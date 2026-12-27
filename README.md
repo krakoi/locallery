@@ -73,7 +73,7 @@ To choose a folder directly:
 bun run start --library /path/to/photos
 ```
 
-> Locallery is intended for one person on localhost. It has no built-in authentication.
+> Locallery is intended for one person on localhost. It has no built-in authentication. Requests from other websites are rejected; open it by IP address, `localhost`, or the exact name set as `server.host`.
 
 <details>
 <summary><strong>CPU and GPU installation options</strong></summary>

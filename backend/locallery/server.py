@@ -1,6 +1,7 @@
 """FastAPI endpoints preserving the shared TypeScript wire contracts."""
 
 import asyncio
+import ipaddress
 import json
 import os
 import signal
@@ -9,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Timer
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -21,6 +23,32 @@ from .service import Service
 
 DIST = Path(__file__).resolve().parents[2] / "dist"
 SHUTDOWN_TIMEOUT = 5
+
+
+def host_allowed(host, configured):
+    """DNS rebinding needs a domain name, so IP literals are safe to accept."""
+    try:
+        name = (urlsplit(f"//{host}").hostname or "").rstrip(".")
+        if name in ("localhost", configured.lower()):
+            return True
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+def origin_allowed(origin, host):
+    """Accept same-origin requests and local pages such as the Vite dev server."""
+    if origin is None:
+        return True
+    try:
+        url = urlsplit(origin)
+        name = url.hostname or ""
+        if url.netloc.lower() == host.lower() or name == "localhost":
+            return True
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
 
 
 class GalleryServer(uvicorn.Server):
@@ -151,7 +179,12 @@ def create_app(config=None, embedder_factory=None):
     app.state.begin_shutdown = begin_shutdown
 
     @app.middleware("http")
-    async def indexing_gate(request, next_handler):
+    async def request_gate(request, next_handler):
+        host = request.headers.get("host", "")
+        if not host_allowed(host, config.host) or not origin_allowed(
+            request.headers.get("origin"), host
+        ):
+            return JSONResponse({"error": "Request not allowed"}, status_code=403)
         if service.stopping.is_set():
             return JSONResponse({"error": "Server is shutting down"}, status_code=503)
         if (

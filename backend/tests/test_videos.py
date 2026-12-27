@@ -206,7 +206,7 @@ def test_video_original_supports_byte_range_requests(video_library):
 
     config, _, source = video_library
     app = create_app(config, VideoEmbedder)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         deadline = time.monotonic() + 15
         while client.get("/api/status").json()["busy"] and time.monotonic() < deadline:
             time.sleep(0.02)

@@ -2,14 +2,17 @@
 
 import os
 import subprocess
+import time
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 from locallery.config import Config
 from locallery.db import open_database
 from locallery.embedding import normalize
 from locallery.images import make_preview
 from locallery.indexer import scan
+from locallery.server import create_app, host_allowed, origin_allowed
 from locallery.service import Service
 from locallery.videos import VideoSettings, prepare_video, probe_video
 from PIL import Image, ImageCms
@@ -159,3 +162,59 @@ def test_failed_scan_logs_a_traceback(tmp_path, capsys):
     assert service.progress["stage"] == "error"
     error = capsys.readouterr().err
     assert "Traceback" in error and "broken checkpoint" in error
+
+
+# HTTP
+
+
+@pytest.fixture
+def client(tmp_path):
+    library = tmp_path / "library"
+    library.mkdir()
+    Image.new("RGB", (8, 8), "red").save(library / "a.png")
+    app = create_app(Config(library, tmp_path / "data"), FakeEmbedder)
+    with TestClient(app, base_url="http://localhost:3000") as client:
+        deadline = time.monotonic() + 10
+        while client.get("/api/status").json()["busy"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        yield client
+
+
+def test_foreign_hosts_and_origins_are_rejected(client):
+    assert client.get("/api/images").status_code == 200
+    for path in ("/api/images", "/api/status", "/"):
+        response = client.get(path, headers={"host": "evil.example:3000"})
+        assert response.status_code == 403
+    for origin in ("http://evil.example", "null"):
+        response = client.post("/api/rescan", headers={"origin": origin})
+        assert response.status_code == 403
+    response = client.post("/api/rescan", headers={"origin": "http://localhost:3000"})
+    assert response.status_code == 202
+
+
+@pytest.mark.parametrize(
+    ("host", "configured", "allowed"),
+    [
+        ("localhost:3000", "127.0.0.1", True),
+        ("127.0.0.1:3000", "127.0.0.1", True),
+        ("[::1]:3000", "::1", True),
+        ("192.168.1.5:3000", "0.0.0.0", True),
+        ("Gallery.lan:3000", "gallery.lan", True),
+        ("evil.example", "127.0.0.1", False),
+        ("localhost.evil.example", "127.0.0.1", False),
+        ("127.0.0.1.evil.example", "127.0.0.1", False),
+        ("[broken", "127.0.0.1", False),
+        ("", "127.0.0.1", False),
+    ],
+)
+def test_host_policy(host, configured, allowed):
+    assert host_allowed(host, configured) is allowed
+
+
+def test_origin_policy():
+    assert origin_allowed(None, "localhost:3000")
+    assert origin_allowed("http://192.168.1.5:3000", "192.168.1.5:3000")
+    assert origin_allowed("http://127.0.0.1:5173", "127.0.0.1:3000")
+    assert not origin_allowed("http://192.168.1.9", "192.168.1.5:3000")
+    assert not origin_allowed("http://localhost.evil.example", "localhost:3000")
