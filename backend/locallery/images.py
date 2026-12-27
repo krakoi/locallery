@@ -4,6 +4,7 @@ import io
 import tempfile
 from pathlib import Path
 
+import numpy as np
 from PIL import Image, ImageCms, ImageOps
 
 from .cancellation import run_command
@@ -24,7 +25,10 @@ def make_preview(
 
 
 def _flatten_depth(image):
-    """Return an image with palettes expanded before resampling."""
+    """Return an 8-bit image, with palettes expanded before resampling."""
+    if image.mode.startswith("I;16"):
+        # Pillow clips 16-bit samples to 255 instead of scaling them.
+        return Image.fromarray((np.asarray(image) >> 8).astype(np.uint8))
     if image.mode in ("P", "PA"):
         return image.convert("RGBA" if image.has_transparency_data else "RGB")
     return image.convert("L") if image.mode == "1" else image

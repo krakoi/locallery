@@ -81,3 +81,11 @@ def test_unusual_color_profiles_keep_the_image(tmp_path, mode, corrupt):
     source = tmp_path / "source.png"
     image.save(source, icc_profile=profile)
     assert np.abs(preview_row(source, tmp_path) - np.arange(256)).max() <= 8
+
+
+@pytest.mark.parametrize("extension", ["png", "tif"])
+def test_sixteen_bit_grayscale_is_scaled_not_clipped(tmp_path, extension):
+    source = tmp_path / f"source.{extension}"
+    values = np.tile(np.arange(256, dtype=np.uint16) * 257, (32, 1))
+    Image.fromarray(values).save(source)
+    assert np.abs(preview_row(source, tmp_path) - np.arange(256)).max() <= 4

@@ -9,7 +9,7 @@ import yaml
 
 from .videos import VideoSettings
 
-PREPROCESS = "pillow-jpegli-q90-srgb-white-oriented-fit1280-v1"
+PREPROCESS = "pillow-jpegli-q90-srgb-white-oriented-fit1280-v2"
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 DEFAULTS = {
     "server": {"host": "127.0.0.1", "port": 3000},
