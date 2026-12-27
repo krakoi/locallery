@@ -75,6 +75,14 @@ def local_config_file(directory: Path) -> Path:
     return path if path.exists() else directory / "config.yml"
 
 
+def global_config_directory() -> Path:
+    return Path(os.environ.get("LOCALLERY_HOME", Path.home() / ".locallery")).absolute()
+
+
+def library_setting(raw):
+    return mapping(raw.get("library"), "library").get("path")
+
+
 def choose_library(value: str | None = None) -> Path | None:
     """Remember a prompted album; leave defaults and CLI overrides transient."""
     if value is not None:
@@ -86,6 +94,8 @@ def choose_library(value: str | None = None) -> Path | None:
     if local_dir.is_symlink():
         raise ValueError(f"Application directory must not be a symlink: {local_dir}")
     if local_dir.is_dir():
+        return None
+    if library_setting(load(global_config_directory() / "config.yml")) is not None:
         return None
     if not sys.stdin.isatty():
         return Path.cwd().resolve()
@@ -113,10 +123,7 @@ def choose_library(value: str | None = None) -> Path | None:
 
 def read_config(cwd: Path | None = None, global_directory: Path | None = None):
     cwd = (cwd or Path.cwd()).resolve()
-    global_directory = (
-        global_directory
-        or Path(os.environ.get("LOCALLERY_HOME", Path.home() / ".locallery"))
-    ).absolute()
+    global_directory = (global_directory or global_config_directory()).absolute()
     directory(global_directory)
     global_file = global_directory / "config.yml"
     if not global_file.exists():
@@ -195,14 +202,13 @@ def read_config(cwd: Path | None = None, global_directory: Path | None = None):
     port = server["port"]
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError("server.port must be an integer between 1 and 65535")
-    library = (
-        cwd
-        / text(
-            os.environ.get("LOCALLERY_LIBRARY")
-            or mapping(local_raw.get("library"), "library").get("path", "."),
-            "library.path",
-        )
-    ).resolve()
+    library_path = os.environ.get("LOCALLERY_LIBRARY")
+    if not library_path:
+        library_path = "."
+        for raw in (global_raw, local_raw):
+            if "path" in mapping(raw.get("library"), "library"):
+                library_path = raw["library"]["path"]
+    library = (cwd / Path(text(library_path, "library.path")).expanduser()).resolve()
     storage = (local_dir / "data").resolve()
     if inside(storage, library) or library == local_dir.resolve():
         raise ValueError("library.path must be outside application storage")

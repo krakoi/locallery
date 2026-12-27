@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from locallery.config import Config
+from locallery.config import Config, choose_library, read_config
 from locallery.db import open_database
 from locallery.embedding import normalize
 from locallery.images import make_preview
@@ -238,6 +238,23 @@ def test_unchanged_previews_are_not_sent_again(client):
         assert cached.headers["etag"] == etag
     changed = client.get(url, headers={"if-none-match": '"other"'})
     assert changed.status_code == 200 and changed.content == first.content
+
+
+# Configuration and launch
+
+
+def test_global_library_path_is_a_default(tmp_path, monkeypatch):
+    home, cwd = tmp_path / "home", tmp_path / "cwd"
+    home.mkdir()
+    cwd.mkdir()
+    (home / "config.yml").write_text(f"library:\n  path: {tmp_path / 'album'}\n")
+    monkeypatch.setenv("LOCALLERY_HOME", str(home))
+    monkeypatch.delenv("LOCALLERY_LIBRARY", raising=False)
+    monkeypatch.chdir(cwd)
+    assert choose_library() is None
+    assert read_config().library == tmp_path / "album"
+    (cwd / ".locallery/config.yaml").write_text("library:\n  path: local\n")
+    assert read_config().library == cwd / "local"
 
 
 @pytest.mark.skipif(not shutil.which("bun"), reason="Bun is not installed")

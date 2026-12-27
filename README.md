@@ -87,7 +87,7 @@ CUDA installs use the CUDA 12.8 PyTorch wheels and need a working NVIDIA driver.
 <details>
 <summary><strong>How your library folder is remembered</strong></summary>
 
-Choosing another folder saves its absolute path in `.locallery/config.yaml`; accepting the current directory does not create a config file. If the working directory already contains `.locallery`, the prompt is skipped: the app uses its configured library, or the current directory. Without an interactive terminal, it defaults to the current directory.
+Choosing another folder saves its absolute path in `.locallery/config.yaml`; accepting the current directory does not create a config file. If the working directory already contains `.locallery`, or `library.path` is set in the global config, the prompt is skipped: the app uses the local setting, then the global one, then the current directory. Without an interactive terminal, it defaults to the current directory.
 
 </details>
 
