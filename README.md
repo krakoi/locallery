@@ -188,7 +188,7 @@ Scans detect changes by path, size, and modification time, then hash new or chan
 
 Each video gets one embedding from sampled visual frames; audio is not indexed. The default samples at 1 FPS, keeping at most 32 frames spread across the clip. `overflow_strategy: truncate` keeps the opening frames instead. Timestamps are passed to the official processor.
 
-`video.fps` accepts values greater than 0 and up to 60; `max_frames` accepts 1–48. A short event may fall between samples, and search returns whole videos, not matching timestamps. Frame timing is approximate for variable-frame-rate files.
+`video.fps` accepts values greater than 0 and up to 60; `max_frames` accepts 1–48. A short event may fall between samples, and search returns whole videos, not matching timestamps. Frame timing is approximate for variable-frame-rate files; samples past the last frame repeat it.
 
 Video indexing can be slow. With `video.enabled: false`, existing indexed videos remain available, but new or changed videos wait until scanning is enabled again.
 

@@ -1,6 +1,7 @@
 """Regressions found by reviewing real-world files, clients, and signals."""
 
 import os
+import subprocess
 
 import numpy as np
 import pytest
@@ -9,6 +10,7 @@ from locallery.db import open_database
 from locallery.embedding import normalize
 from locallery.images import make_preview
 from locallery.indexer import scan
+from locallery.videos import VideoSettings, prepare_video, probe_video
 from PIL import Image, ImageCms
 
 
@@ -23,6 +25,10 @@ class FakeEmbedder:
 
     def embed_images(self, paths):
         return np.stack([normalize(np.ones(768)) for _ in paths])
+
+
+def ffmpeg(*args):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
 
 
 # Indexing
@@ -89,3 +95,26 @@ def test_sixteen_bit_grayscale_is_scaled_not_clipped(tmp_path, extension):
     values = np.tile(np.arange(256, dtype=np.uint16) * 257, (32, 1))
     Image.fromarray(values).save(source)
     assert np.abs(preview_row(source, tmp_path) - np.arange(256)).max() <= 4
+
+
+@pytest.mark.parametrize("extension", ["mkv", "webm"])
+def test_video_shorter_than_its_audio_uses_the_video_duration(tmp_path, extension):
+    source = tmp_path / f"source.{extension}"
+    ffmpeg(
+        *("-f", "lavfi", "-i", "testsrc=d=2:s=64x48:r=10"),
+        *("-f", "lavfi", "-i", "sine=d=5", source),
+    )
+    assert probe_video(source)["duration"] == pytest.approx(2, abs=0.2)
+    prepare_video(source, "clip", tmp_path / "data", VideoSettings())
+
+
+def test_sampling_past_the_last_frame_repeats_it(tmp_path, monkeypatch):
+    source = tmp_path / "source.mp4"
+    ffmpeg("-f", "lavfi", "-i", "testsrc=d=2:s=64x48:r=10", source)
+    metadata = probe_video(source) | {"duration": 5.0, "total_num_frames": 50}
+    monkeypatch.setattr("locallery.videos.probe_video", lambda *args: metadata)
+    prepare_video(source, "clip", tmp_path / "data", VideoSettings())
+    frames = sorted((tmp_path / "data/videos/clip").glob("*.jpg"))
+    assert len(frames) >= 4
+    assert frames[-1].read_bytes() == frames[-2].read_bytes()
+    assert frames[0].read_bytes() != frames[-1].read_bytes()
