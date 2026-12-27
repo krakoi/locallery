@@ -27,7 +27,7 @@ SUPPORTED_VIDEOS = {
     ".m2ts",
     ".3gp",
 }
-VIDEO_PREPROCESS = "ffmpeg-seek-official-sampling-jpegli1280-v1"
+VIDEO_PREPROCESS = "ffmpeg-seek-official-sampling-jpegli1280-v2"
 
 
 @dataclass(frozen=True)
@@ -176,7 +176,7 @@ def prepare_video(
                 "-frames:v",
                 "1",
                 "-vf",
-                "scale=w='min(1280,iw*sar)':h='min(1280,ih)':force_original_aspect_ratio=decrease,setsar=1",
+                "scale=w='max(1,trunc(iw*sar))':h=ih,setsar=1,scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease",
                 "-f",
                 "image2pipe",
                 "-c:v",

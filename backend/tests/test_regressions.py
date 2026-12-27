@@ -118,3 +118,28 @@ def test_sampling_past_the_last_frame_repeats_it(tmp_path, monkeypatch):
     assert len(frames) >= 4
     assert frames[-1].read_bytes() == frames[-2].read_bytes()
     assert frames[0].read_bytes() != frames[-1].read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("size", "ratio", "expected"),
+    [
+        ("64x48", "2", (128, 48)),
+        ("64x48", "1", (64, 48)),
+        ("1000x480", "2", (1280, 307)),
+    ],
+)
+def test_anamorphic_video_keeps_its_display_shape(tmp_path, size, ratio, expected):
+    source = tmp_path / "source.mp4"
+    ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc=d=1:s={size}:r=5",
+        "-vf",
+        f"setsar={ratio}",
+        source,
+    )
+    _, width, height, _, _ = prepare_video(
+        source, "clip", tmp_path / "data", VideoSettings()
+    )
+    assert (width, height) == pytest.approx(expected, abs=1)
