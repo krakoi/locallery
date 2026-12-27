@@ -7,8 +7,9 @@ import pytest
 from locallery.config import Config
 from locallery.db import open_database
 from locallery.embedding import normalize
+from locallery.images import make_preview
 from locallery.indexer import scan
-from PIL import Image
+from PIL import Image, ImageCms
 
 
 class FakeEmbedder:
@@ -55,3 +56,28 @@ def test_non_utf8_names_are_reported_without_stopping_the_scan(tmp_path):
         r"caf\udce9.png",
         r"dir\udce9",
     ]
+
+
+def gradient():
+    return Image.fromarray(np.tile(np.arange(256, dtype=np.uint8), (32, 1)))
+
+
+def preview_row(source, tmp_path):
+    cache, _, _ = make_preview(source, source.stem, tmp_path / "data")
+    with Image.open(cache) as preview:
+        return np.asarray(preview.convert("L"))[16].astype(int)
+
+
+@pytest.mark.parametrize("mode", ["L", "LA", "P", "RGB", "RGBA"])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_unusual_color_profiles_keep_the_image(tmp_path, mode, corrupt):
+    profile = (
+        b"not a profile" * 20
+        if corrupt
+        else ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    )
+    image = gradient()
+    image = image.convert("RGB").quantize(256) if mode == "P" else image.convert(mode)
+    source = tmp_path / "source.png"
+    image.save(source, icc_profile=profile)
+    assert np.abs(preview_row(source, tmp_path) - np.arange(256)).max() <= 8

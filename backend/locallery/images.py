@@ -23,12 +23,34 @@ def make_preview(
         return _make_preview(source, cache, Path(temporary_dir), check_running)
 
 
+def _flatten_depth(image):
+    """Return an image with palettes expanded before resampling."""
+    if image.mode in ("P", "PA"):
+        return image.convert("RGBA" if image.has_transparency_data else "RGB")
+    return image.convert("L") if image.mode == "1" else image
+
+
+def _to_srgb(image, profile):
+    """Apply an embedded profile, ignoring one that is corrupt or mismatched."""
+    if image.mode in ("LA", "RGBA"):
+        image = image.convert(image.mode[:-1])
+    try:
+        source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        if image.mode == "L" and source.profile.xcolor_space.strip() == "RGB":
+            image = image.convert("RGB")
+        return ImageCms.profileToProfile(
+            image, source, ImageCms.createProfile("sRGB"), outputMode="RGB"
+        )
+    except (OSError, ValueError, ImageCms.PyCMSError):
+        return image.convert("RGB")
+
+
 def _make_preview(source, cache, directory, check_running):
     temporary, encoded = directory / "input.png", directory / "output.jpg"
     try:
         with Image.open(source) as original:
             original.seek(0)
-            image = ImageOps.exif_transpose(original)
+            image = _flatten_depth(ImageOps.exif_transpose(original))
             image.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
             if profile := original.info.get("icc_profile"):
                 alpha = (
@@ -36,12 +58,7 @@ def _make_preview(source, cache, directory, check_running):
                     if "A" in image.getbands()
                     else None
                 )
-                image = ImageCms.profileToProfile(
-                    image,
-                    ImageCms.ImageCmsProfile(io.BytesIO(profile)),
-                    ImageCms.createProfile("sRGB"),
-                    outputMode="RGB",
-                )
+                image = _to_srgb(image, profile)
                 if alpha is not None:
                     image.putalpha(alpha)
             rgba = image.convert("RGBA")
