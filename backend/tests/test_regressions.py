@@ -10,6 +10,7 @@ from locallery.db import open_database
 from locallery.embedding import normalize
 from locallery.images import make_preview
 from locallery.indexer import scan
+from locallery.service import Service
 from locallery.videos import VideoSettings, prepare_video, probe_video
 from PIL import Image, ImageCms
 
@@ -143,3 +144,18 @@ def test_anamorphic_video_keeps_its_display_shape(tmp_path, size, ratio, expecte
         source, "clip", tmp_path / "data", VideoSettings()
     )
     assert (width, height) == pytest.approx(expected, abs=1)
+
+
+def test_failed_scan_logs_a_traceback(tmp_path, capsys):
+    class Broken(FakeEmbedder):
+        def load(self):
+            raise RuntimeError("broken checkpoint")
+
+    service = Service(
+        Config(tmp_path, tmp_path / "data"), lambda progress: None, Broken
+    )
+    service.rescan()
+    service.close()
+    assert service.progress["stage"] == "error"
+    error = capsys.readouterr().err
+    assert "Traceback" in error and "broken checkpoint" in error
