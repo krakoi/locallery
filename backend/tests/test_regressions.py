@@ -1,8 +1,13 @@
 """Regressions found by reviewing real-world files, clients, and signals."""
 
 import os
+import shutil
+import signal
+import socket
 import subprocess
 import time
+import urllib.request
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -16,6 +21,8 @@ from locallery.server import create_app, host_allowed, origin_allowed
 from locallery.service import Service
 from locallery.videos import VideoSettings, prepare_video, probe_video
 from PIL import Image, ImageCms
+
+REPO = Path(__file__).resolve().parents[2]
 
 
 class FakeEmbedder:
@@ -231,3 +238,47 @@ def test_unchanged_previews_are_not_sent_again(client):
         assert cached.headers["etag"] == etag
     changed = client.get(url, headers={"if-none-match": '"other"'})
     assert changed.status_code == 200 and changed.content == first.content
+
+
+@pytest.mark.skipif(not shutil.which("bun"), reason="Bun is not installed")
+def test_ctrl_c_through_the_bun_launcher_shuts_down_cleanly(tmp_path):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    (tmp_path / "bogus").mkdir()
+    (tmp_path / ".locallery").mkdir()
+    # An unusable local checkpoint keeps the server up without loading a model.
+    (tmp_path / ".locallery/config.yaml").write_text(
+        f"server:\n  port: {port}\nembedding:\n  model: ./bogus\n  device: cpu\n"
+    )
+    process = subprocess.Popen(
+        ["bun", str(REPO / "scripts/start.ts")],
+        cwd=tmp_path,
+        env=os.environ | {"PYTHONPATH": str(REPO / "backend"), "HF_HUB_OFFLINE": "1"},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                url = f"http://127.0.0.1:{port}/api/status"
+                with urllib.request.urlopen(url, timeout=1) as response:
+                    if b'"error"' in response.read():
+                        break
+            except OSError:
+                pass
+            assert time.monotonic() < deadline, "Server did not start"
+            time.sleep(0.05)
+        # Terminals signal the whole foreground group; the launcher forwards too.
+        os.killpg(process.pid, signal.SIGINT)
+        output, _ = process.communicate(timeout=10)
+        assert process.returncode == 0, output
+        assert "Application shutdown complete" in output
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()

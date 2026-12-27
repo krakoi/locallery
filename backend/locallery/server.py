@@ -23,6 +23,8 @@ from .service import Service
 
 DIST = Path(__file__).resolve().parents[2] / "dist"
 SHUTDOWN_TIMEOUT = 5
+# A terminal and the Bun launcher can both deliver the same Ctrl+C.
+DUPLICATE_SIGNAL_WINDOW = 0.1
 
 
 def host_allowed(host, configured):
@@ -63,7 +65,17 @@ def not_modified(request, response):
 class GalleryServer(uvicorn.Server):
     """Notify the app before Uvicorn waits for long-lived HTTP streams."""
 
+    interrupted_at = None
+
     def handle_exit(self, sig, frame):
+        now = time.monotonic()
+        if sig == signal.SIGINT:
+            if (
+                self.interrupted_at is not None
+                and now - self.interrupted_at < DUPLICATE_SIGNAL_WINDOW
+            ):
+                return
+            self.interrupted_at = now
         if self.should_exit and sig == signal.SIGINT:
             # Replaying repeated SIGINT through asyncio cancels lifespan cleanup
             # and leaves Python joining a blocked inference thread at exit.
