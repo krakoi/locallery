@@ -128,6 +128,8 @@
 
   async function loadGallery() {
     const version = ++requestVersion;
+    // This supersedes any search still in flight.
+    searching = false;
     loading = true;
     error = '';
 

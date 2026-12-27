@@ -200,7 +200,7 @@ Video indexing can be slow. With `video.enabled: false`, existing indexed videos
 bun run dev       # Backend reload and Vite frontend
 bun run lint      # ESLint and Ruff
 bun run check     # Svelte and TypeScript
-bun run test      # Backend tests and search-history unit test
+bun run test      # Backend, search-history, and UI component tests
 bun run build
 bun run format    # Prettier and Ruff
 ```
