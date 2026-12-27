@@ -59,6 +59,18 @@ def scan(config, db, embedder, report, check_running=lambda: None):
         if len(progress["errors"]) < 30:
             progress["errors"].append({"path": str(path), "message": str(exception)})
 
+    def storable(path):
+        """SQLite and JSON need UTF-8; report other names without stopping."""
+        try:
+            path.encode()
+            return True
+        except UnicodeEncodeError:
+            error(
+                path.encode(errors="backslashreplace").decode(),
+                "Name is not valid UTF-8; rename it to include it",
+            )
+            return False
+
     def walk(relative="", parent=None):
         check_running()
         nonlocal complete
@@ -81,19 +93,22 @@ def scan(config, db, embedder, report, check_running=lambda: None):
                     if entry.name == ".locallery" or entry.is_symlink():
                         progress["skipped"] += 1
                     elif entry.is_dir(follow_symlinks=False):
-                        walk(path, folder_id)
+                        if storable(path):
+                            walk(path, folder_id)
                     elif entry.is_file(follow_symlinks=False):
                         suffix = PurePosixPath(entry.name).suffix.lower()
-                        if suffix in SUPPORTED_VIDEOS and not config.video.enabled:
+                        if suffix not in SUPPORTED | SUPPORTED_VIDEOS:
+                            progress["skipped"] += 1
+                        elif not storable(path):
+                            continue
+                        elif suffix in SUPPORTED_VIDEOS and not config.video.enabled:
                             # Keep previously indexed videos that still exist.
                             seen.add(path)
                             progress["skipped"] += 1
-                        elif suffix in SUPPORTED | SUPPORTED_VIDEOS:
+                        else:
                             files.append(path)
                             seen.add(path)
                             progress["discovered"] += 1
-                        else:
-                            progress["skipped"] += 1
                     if (progress["discovered"] + progress["skipped"]) % 100 == 0:
                         emit()
         except OSError as exception:
