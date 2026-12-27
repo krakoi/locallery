@@ -177,7 +177,7 @@ Image preparation overlaps batched inference. Failed batches are split to isolat
 <details>
 <summary><strong>How indexing and storage work</strong></summary>
 
-SQLite stores metadata and embeddings. cjpegli creates oriented JPEG previews capped at 1,280 pixels without upscaling; the same previews are used for inference. Symlinks and `.locallery` directories are skipped.
+SQLite stores metadata and embeddings. cjpegli creates oriented JPEG previews capped at 1,280 pixels without upscaling; the same previews are used for inference. Symlinks and `.locallery` directories are skipped. Files and folders whose names are not valid UTF-8 are listed as scan errors and left out until renamed. Unreadable color profiles are ignored, and 16-bit grayscale is scaled to 8 bits.
 
 Scans detect changes by path, size, and modification time, then hash new or changed files to reuse duplicate content. Completed results persist as scanning proceeds. Removed files are reconciled after a complete traversal; interrupted scans retry remaining work on the next launch. There is no file watcher or periodic scan. Unused preview files are retained; automatic cache cleanup is not implemented.
 
@@ -237,6 +237,8 @@ For CUDA:
 
 <details>
 <summary><strong>Verification and known limitations</strong></summary>
+
+Regression tests cover non-UTF-8 names, unusual color profiles, 16-bit grayscale, videos with longer audio or non-square pixels, request origins, preview revalidation, Ctrl+C through the Bun launcher, and abandoning a search. They use fake embedders; the current preprocessing version has not been rechecked with the actual model.
 
 CPU float32 has been checked with real photos and short videos; cached model loading was verified without network access. Batched photo embeddings matched individual results above 0.9999 cosine similarity. GPU/MPS inference and bfloat16 equivalence have not been verified. Installer checks cover CPU/CUDA selection, interactive prompts, missing dependencies, and launches from another directory using fake dependency commands; CUDA installation was not exercised on this host. The CPU indexing benchmark used nine photos under concurrent load, so it does not establish a general speedup. Search uses approximate ranking above 10,000 eligible files; retrieval quality on very large real libraries remains unverified.
 
