@@ -218,3 +218,16 @@ def test_origin_policy():
     assert origin_allowed("http://127.0.0.1:5173", "127.0.0.1:3000")
     assert not origin_allowed("http://192.168.1.9", "192.168.1.5:3000")
     assert not origin_allowed("http://localhost.evil.example", "localhost:3000")
+
+
+def test_unchanged_previews_are_not_sent_again(client):
+    item = client.get("/api/images").json()["items"][0]
+    url = f"/api/images/{item['id']}/preview"
+    first = client.get(url)
+    etag = first.headers["etag"]
+    for value in (etag, f'W/{etag}, "other"', "*"):
+        cached = client.get(url, headers={"if-none-match": value})
+        assert cached.status_code == 304 and not cached.content
+        assert cached.headers["etag"] == etag
+    changed = client.get(url, headers={"if-none-match": '"other"'})
+    assert changed.status_code == 200 and changed.content == first.content

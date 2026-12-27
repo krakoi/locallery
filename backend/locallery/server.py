@@ -51,6 +51,15 @@ def origin_allowed(origin, host):
         return False
 
 
+def not_modified(request, response):
+    """Starlette sets validators on files but does not evaluate them."""
+    tags = request.headers.get("if-none-match")
+    if tags is None:
+        return False
+    values = {tag.strip().removeprefix("W/") for tag in tags.split(",")}
+    return "*" in values or response.headers["etag"] in values
+
+
 class GalleryServer(uvicorn.Server):
     """Notify the app before Uvicorn waits for long-lived HTTP streams."""
 
@@ -310,15 +319,25 @@ def create_app(config=None, embedder_factory=None):
         return await call(service.get_image, image_id)
 
     @app.get("/api/images/{image_id}/{kind}")
-    async def image_file(image_id: str, kind: str):
+    async def image_file(request: Request, image_id: str, kind: str):
         if kind not in ("preview", "original"):
             return JSONResponse({"error": "Not found"}, status_code=404)
         file = await call(service.image_file, image_id, kind)
-        return FileResponse(
+        response = FileResponse(
             file,
+            stat_result=file.stat(),
             media_type="image/jpeg" if kind == "preview" else None,
             headers={"cache-control": "no-cache", "x-content-type-options": "nosniff"},
         )
+        if not_modified(request, response):
+            return Response(
+                status_code=304,
+                headers={
+                    name: response.headers[name]
+                    for name in ("cache-control", "etag", "last-modified")
+                },
+            )
+        return response
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD"])
     async def frontend(path: str):
