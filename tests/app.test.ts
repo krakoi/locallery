@@ -133,3 +133,21 @@ test('clearing the reference during a search returns to a usable gallery', async
   find('.reference-chip button').click();
   await expectIdleGallery();
 });
+
+test('clicking outside the viewer closes it, clicking inside does not', async () => {
+  await open();
+  find('.image-open').click();
+  await settle();
+  const dialog = find<HTMLDialogElement>('dialog');
+  dialog.getBoundingClientRect = () => new DOMRect(100, 100, 200, 200);
+  const click = (clientX: number, clientY: number) =>
+    dialog.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, clientX, clientY }),
+    );
+  click(150, 150);
+  await settle();
+  expect(document.querySelector('dialog')).not.toBeNull();
+  click(20, 150);
+  await settle();
+  expect(document.querySelector('dialog')).toBeNull();
+});
