@@ -17,7 +17,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from .cancellation import ScanCancelled
-from .config import choose_library, read_config
+from .config import (
+    ADDED_LIBRARY_VARIABLE,
+    LIBRARY_VARIABLE,
+    choose_library,
+    read_config,
+)
 from .indexer import initial_progress
 from .service import Service
 
@@ -93,6 +98,45 @@ class GalleryServer(uvicorn.Server):
                 break
             app = getattr(app, "app", None)
         await super().shutdown(sockets)
+
+
+async def read_json(request, limit):
+    """Read a bounded JSON object; an empty body means no options."""
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > limit:
+            raise RequestTooLarge
+    try:
+        body = json.loads(data or b"{}")
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("Invalid JSON") from None
+    if not isinstance(body, dict):
+        raise ValueError("Request must be an object")
+    return body
+
+
+def text_field(value, name):
+    if not isinstance(value, str) or len(value) > 2000:
+        raise ValueError(f"Invalid {name}")
+    return value
+
+
+def text_list(value, name):
+    if not isinstance(value, list):
+        raise ValueError(f"Invalid {name}")
+    return [text_field(entry, name) for entry in value]
+
+
+def image_reference(value):
+    """An image and the content it had when the folders were compared."""
+    if not isinstance(value, dict):
+        raise ValueError("Invalid image")
+    return {name: text_field(value.get(name), name) for name in ("id", "hash")}
+
+
+class RequestTooLarge(Exception):
+    pass
 
 
 def create_app(config=None, embedder_factory=None):
@@ -223,6 +267,10 @@ def create_app(config=None, embedder_factory=None):
             status_code=404 if "not found" in str(exception).lower() else 400,
         )
 
+    @app.exception_handler(RequestTooLarge)
+    async def too_large(request, exception):
+        return JSONResponse({"error": "Request too large"}, status_code=413)
+
     @app.exception_handler(ScanCancelled)
     async def stopped(request, exception):
         return JSONResponse({"error": "Server is shutting down"}, status_code=503)
@@ -264,8 +312,19 @@ def create_app(config=None, embedder_factory=None):
         )
 
     @app.post("/api/rescan")
-    async def rescan():
+    async def rescan(request: Request):
         nonlocal scan_task
+        body = await read_json(request, 10000)
+        gallery_id, confirm_empty = body.get("galleryId"), body.get("confirmEmpty")
+        if gallery_id is not None and all(
+            gallery.id != gallery_id for gallery in config.galleries
+        ):
+            raise ValueError("Gallery not found")
+        # Records may only be dropped for one gallery the user is looking at.
+        if confirm_empty not in (None, False, True) or (
+            confirm_empty and gallery_id is None
+        ):
+            raise ValueError("Invalid confirmEmpty")
         if (
             state["progress"]["busy"]
             or state["pending"]
@@ -273,12 +332,26 @@ def create_app(config=None, embedder_factory=None):
         ):
             return JSONResponse({"error": "A job is already running"}, status_code=409)
         publish(initial_progress())
-        scan_task = asyncio.create_task(call(service.rescan))
+        scan_task = asyncio.create_task(
+            call(service.rescan, gallery_id, bool(confirm_empty))
+        )
         return JSONResponse({"accepted": True}, status_code=202)
 
+    async def exclusive(function, *args):
+        """Run a job that a rescan must not overtake."""
+        state["pending"] += 1
+        try:
+            return await call(function, *args)
+        finally:
+            state["pending"] -= 1
+
+    @app.get("/api/galleries")
+    async def get_galleries():
+        return await call(service.get_galleries)
+
     @app.get("/api/folders")
-    async def get_folders():
-        return await call(service.get_folders)
+    async def get_folders(request: Request):
+        return await call(service.get_folders, request.query_params.get("galleryId"))
 
     @app.get("/api/images")
     async def get_images(request: Request):
@@ -294,37 +367,59 @@ def create_app(config=None, embedder_factory=None):
         if page < 1 or not 1 <= size <= 200 or (group is not None and group < 0):
             raise ValueError("Invalid pagination or group")
         return await call(
-            service.get_images, page, size, request.query_params.get("folderId"), group
+            service.get_images,
+            request.query_params.get("galleryId"),
+            page,
+            size,
+            request.query_params.get("folderId"),
+            group,
         )
 
     @app.get("/api/groups")
-    async def get_groups():
-        return await call(service.get_groups)
+    async def get_groups(request: Request):
+        return await call(service.get_groups, request.query_params.get("galleryId"))
 
     @app.post("/api/search")
     async def search(request: Request):
-        data = bytearray()
-        async for chunk in request.stream():
-            data.extend(chunk)
-            if len(data) > 10000:
-                return JSONResponse({"error": "Request too large"}, status_code=413)
-        try:
-            body = json.loads(data)
-        except (ValueError, UnicodeDecodeError):
-            raise ValueError("Invalid JSON") from None
-        if not isinstance(body, dict):
-            raise ValueError("Search must be an object")
-        clean = {}
-        for key in ("query", "folderId", "referenceImageId"):
-            if key in body:
-                if not isinstance(body[key], str) or len(body[key]) > 2000:
-                    raise ValueError(f"Invalid {key}")
-                clean[key] = body[key]
-        state["pending"] += 1
-        try:
-            return await call(service.search, clean)
-        finally:
-            state["pending"] -= 1
+        body = await read_json(request, 10000)
+        clean = {
+            key: text_field(body[key], key)
+            for key in ("query", "galleryId", "folderId", "referenceImageId")
+            if key in body
+        }
+        return await exclusive(service.search, clean)
+
+    @app.post("/api/duplicates")
+    async def find_duplicates(request: Request):
+        return await exclusive(service.find_duplicates, await read_json(request, 10000))
+
+    @app.post("/api/trash")
+    async def trash(request: Request):
+        body = await read_json(request, 64 * 1024 * 1024)
+        items = body.get("items")
+        if not isinstance(items, list) or not items:
+            raise ValueError("Select at least one image")
+        clean = []
+        for item in items:
+            reference = image_reference(item)
+            keep = item.get("keep")
+            if not isinstance(keep, list):
+                raise ValueError("Invalid keep")
+            clean.append(
+                reference | dict(keep=[image_reference(other) for other in keep])
+            )
+        return await exclusive(service.trash, clean)
+
+    @app.get("/api/index")
+    async def index_summary():
+        return await exclusive(service.index_summary)
+
+    @app.post("/api/index/cleanup")
+    async def clean_up(request: Request):
+        body = await read_json(request, 1024 * 1024)
+        return await exclusive(
+            service.clean_up, text_list(body.get("galleryIds"), "galleryIds")
+        )
 
     @app.get("/api/images/{image_id}")
     async def image(image_id: str):
@@ -380,28 +475,41 @@ def main():
         help="Print server bind settings for the Vite launcher",
     )
     parser.add_argument(
-        "--library", help="Use this album folder without the interactive prompt"
+        "--library",
+        action="append",
+        help="Open only this album folder, without the prompt; repeat for several",
+    )
+    parser.add_argument(
+        "--add-library",
+        action="append",
+        default=[],
+        help="Also open this album folder for this run; repeat for several",
     )
     parser.add_argument("--select-library", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.print_config or args.select_library:
         try:
-            library = choose_library(args.library)
+            chosen = [choose_library(value) for value in args.library or [None]]
+            added = [choose_library(value) for value in args.add_library]
         except ValueError as error:
             parser.error(str(error))
         # Reload workers inherit the choice, including transient CLI overrides.
-        if library is None:
-            os.environ.pop("LOCALLERY_LIBRARY", None)
-        else:
-            os.environ["LOCALLERY_LIBRARY"] = str(library)
-    config = read_config()
+        for name, paths in (
+            (LIBRARY_VARIABLE, chosen),
+            (ADDED_LIBRARY_VARIABLE, added),
+        ):
+            os.environ[name] = json.dumps([str(path) for path in paths if path])
+    try:
+        config = read_config()
+    except ValueError as error:
+        parser.error(str(error))
     if args.print_config:
         print(
             json.dumps(
                 {
                     "host": config.host,
                     "port": config.port,
-                    "library": str(config.library),
+                    "libraries": [str(gallery.path) for gallery in config.galleries],
                 }
             )
         )

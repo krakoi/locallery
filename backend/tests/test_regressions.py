@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from locallery.config import Config, choose_library, read_config
+from locallery.config import Config, Gallery, choose_library, read_config
 from locallery.db import open_database
 from locallery.embedding import normalize
 from locallery.images import make_preview
@@ -59,11 +59,11 @@ def test_non_utf8_names_are_reported_without_stopping_the_scan(tmp_path):
         pytest.skip("Filesystem requires UTF-8 names")
     with open(root + b"/dir\xe9/inside.png", "wb") as file:
         file.write(data)
-    config = Config(library, tmp_path / "data")
+    config = Config((Gallery(library, "Library"),), tmp_path / "data")
     db = open_database(config)
     reports = []
     try:
-        assert scan(config, db, FakeEmbedder(), reports.append)
+        assert scan(config, config.galleries[0], db, FakeEmbedder(), reports.append)
         paths = [row["path"] for row in db.execute("SELECT path FROM images")]
     finally:
         db.close()
@@ -162,7 +162,9 @@ def test_failed_scan_logs_a_traceback(tmp_path, capsys):
             raise RuntimeError("broken checkpoint")
 
     service = Service(
-        Config(tmp_path, tmp_path / "data"), lambda progress: None, Broken
+        Config((Gallery(tmp_path, "Library"),), tmp_path / "data"),
+        lambda progress: None,
+        Broken,
     )
     service.rescan()
     service.close()
@@ -174,12 +176,19 @@ def test_failed_scan_logs_a_traceback(tmp_path, capsys):
 # HTTP
 
 
+def images_url(client):
+    gallery = client.get("/api/galleries").json()[0]
+    return f"/api/images?galleryId={gallery['id']}"
+
+
 @pytest.fixture
 def client(tmp_path):
     library = tmp_path / "library"
     library.mkdir()
     Image.new("RGB", (8, 8), "red").save(library / "a.png")
-    app = create_app(Config(library, tmp_path / "data"), FakeEmbedder)
+    app = create_app(
+        Config((Gallery(library, "Library"),), tmp_path / "data"), FakeEmbedder
+    )
     with TestClient(app, base_url="http://localhost:3000") as client:
         deadline = time.monotonic() + 10
         while client.get("/api/status").json()["busy"]:
@@ -189,7 +198,7 @@ def client(tmp_path):
 
 
 def test_foreign_hosts_and_origins_are_rejected(client):
-    assert client.get("/api/images").status_code == 200
+    assert client.get(images_url(client)).status_code == 200
     for path in ("/api/images", "/api/status", "/"):
         response = client.get(path, headers={"host": "evil.example:3000"})
         assert response.status_code == 403
@@ -228,7 +237,7 @@ def test_origin_policy():
 
 
 def test_unchanged_previews_are_not_sent_again(client):
-    item = client.get("/api/images").json()["items"][0]
+    item = client.get(images_url(client)).json()["items"][0]
     url = f"/api/images/{item['id']}/preview"
     first = client.get(url)
     etag = first.headers["etag"]
@@ -249,12 +258,12 @@ def test_global_library_path_is_a_default(tmp_path, monkeypatch):
     cwd.mkdir()
     (home / "config.yml").write_text(f"library:\n  path: {tmp_path / 'album'}\n")
     monkeypatch.setenv("LOCALLERY_HOME", str(home))
-    monkeypatch.delenv("LOCALLERY_LIBRARY", raising=False)
+    monkeypatch.delenv("LOCALLERY_LIBRARIES", raising=False)
     monkeypatch.chdir(cwd)
     assert choose_library() is None
-    assert read_config().library == tmp_path / "album"
+    assert read_config().galleries[0].path == tmp_path / "album"
     (cwd / ".locallery/config.yaml").write_text("library:\n  path: local\n")
-    assert read_config().library == cwd / "local"
+    assert read_config().galleries[0].path == cwd / "local"
 
 
 @pytest.mark.skipif(not shutil.which("bun"), reason="Bun is not installed")

@@ -1,4 +1,4 @@
-"""Deterministic spherical clustering, independent of folder navigation."""
+"""Deterministic spherical clustering, one set per gallery, independent of its folders."""
 
 import json
 import math
@@ -10,14 +10,19 @@ from .embedding import normalize
 from .vectors import new_index
 
 
-def generate_groups(db, report, check_running=lambda: None):
+def generate_groups(db, gallery_id, report, check_running=lambda: None):
     check_running()
-    count = db.execute("SELECT count(*) FROM images WHERE status='ready'").fetchone()[0]
-    db.executescript("DELETE FROM groups; UPDATE images SET group_id=NULL;")
+    count = db.execute(
+        "SELECT count(*) FROM images WHERE status='ready' AND gallery_id=?",
+        (gallery_id,),
+    ).fetchone()[0]
+    db.execute("DELETE FROM groups WHERE gallery_id=?", (gallery_id,))
+    db.execute("UPDATE images SET group_id=NULL WHERE gallery_id=?", (gallery_id,))
     if not count:
         return
     rows = db.execute(
-        "SELECT a.vector FROM images i JOIN assets a ON a.id=i.asset_id WHERE i.status='ready' ORDER BY i.id LIMIT 10000"
+        "SELECT a.vector FROM images i JOIN assets a ON a.id=i.asset_id WHERE i.status='ready' AND i.gallery_id=? ORDER BY i.id LIMIT 10000",
+        (gallery_id,),
     ).fetchall()
     sample = np.stack(
         [normalize(vector_from(row["vector"])[:256], 256) for row in rows]
@@ -37,7 +42,7 @@ def generate_groups(db, report, check_running=lambda: None):
     counts = [0] * k
     representatives = [[] for _ in range(k)]
     done = 0
-    for rows in vector_batches(db):
+    for rows in vector_batches(db, (gallery_id, "")):
         check_running()
         values = np.stack(
             [normalize(vector_from(row["vector"])[:256], 256) for row in rows]
@@ -65,9 +70,10 @@ def generate_groups(db, report, check_running=lambda: None):
         done += len(rows)
         report(done, count)
     db.executemany(
-        "INSERT INTO groups VALUES (?,?,?)",
+        "INSERT INTO groups VALUES (?,?,?,?)",
         [
             (
+                gallery_id,
                 group,
                 counts[group],
                 json.dumps([key for _, key in representatives[group]]),

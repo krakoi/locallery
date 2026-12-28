@@ -1,18 +1,22 @@
 """Ordinary incremental scans; source files are never modified."""
 
-import hashlib
 import os
 import time
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from .cancellation import ScanCancelled
+from .db import folder_id, save_folder, save_image
 from .images import SUPPORTED
 from .pipeline import ImagePipeline, hash_file
 from .videos import SUPPORTED_VIDEOS, cache_exists, prepare_video, video_fingerprint
 
 
-def opaque(value):
-    return hashlib.sha256(value.encode()).hexdigest()[:24]
+def is_trash(entry):
+    """Trashed files are gone to the user, even on a drive with its own trash."""
+    if entry.name == ".Trash" or entry.name.startswith(".Trash-"):
+        return True
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    return entry.name == "Trash" and Path(entry.path) == data / "Trash"
 
 
 def initial_progress():
@@ -34,7 +38,20 @@ def initial_progress():
     )
 
 
-def scan(config, db, embedder, report, check_running=lambda: None):
+def scan(
+    config,
+    gallery,
+    db,
+    embedder,
+    report,
+    check_running=lambda: None,
+    confirm_empty=False,
+):
+    """Index one gallery and record whether its folder is available.
+
+    A folder that cannot be listed, or that suddenly holds no media, is most likely
+    an unmounted drive, so its records stay until the user confirms it is empty.
+    """
     progress = initial_progress()
     progress.update(
         stage="discovering",
@@ -42,13 +59,13 @@ def scan(config, db, embedder, report, check_running=lambda: None):
         if config.video.enabled
         else "Discovering images (video scanning disabled)",
     )
-    complete = True
-    files, seen, seen_folders = [], set(), {"root"}
+    complete, available = True, True
+    files, seen, seen_folders = [], set(), set()
     fingerprint = embedder.fingerprint
     video_fp = video_fingerprint(fingerprint, config.video)
     db.execute(
-        "UPDATE images SET status='pending' WHERE asset_id IN (SELECT id FROM assets WHERE fingerprint<>CASE WHEN media_type='video' THEN ? ELSE ? END)",
-        (video_fp, fingerprint),
+        "UPDATE images SET status='pending' WHERE gallery_id=? AND asset_id IN (SELECT id FROM assets WHERE fingerprint<>CASE WHEN media_type='video' THEN ? ELSE ? END)",
+        (gallery.id, video_fp, fingerprint),
     )
 
     def emit():
@@ -73,28 +90,22 @@ def scan(config, db, embedder, report, check_running=lambda: None):
 
     def walk(relative="", parent=None):
         check_running()
-        nonlocal complete
-        folder_id = opaque("folder:" + relative) if relative else "root"
-        seen_folders.add(folder_id)
-        db.execute(
-            "INSERT OR REPLACE INTO folders VALUES (?,?,?,?)",
-            (
-                folder_id,
-                relative,
-                parent,
-                PurePosixPath(relative).name if relative else "Library",
-            ),
-        )
+        nonlocal complete, available
+        identifier = folder_id(gallery.id, relative)
+        seen_folders.add(identifier)
+        save_folder(db, gallery, relative, parent)
         try:
-            with os.scandir(config.library / relative) as entries:
+            with os.scandir(gallery.path / relative) as entries:
                 for entry in entries:
                     check_running()
                     path = f"{relative}/{entry.name}" if relative else entry.name
                     if entry.name == ".locallery" or entry.is_symlink():
                         progress["skipped"] += 1
                     elif entry.is_dir(follow_symlinks=False):
-                        if storable(path):
-                            walk(path, folder_id)
+                        if is_trash(entry):
+                            progress["skipped"] += 1
+                        elif storable(path):
+                            walk(path, identifier)
                     elif entry.is_file(follow_symlinks=False):
                         suffix = PurePosixPath(entry.name).suffix.lower()
                         if suffix not in SUPPORTED | SUPPORTED_VIDEOS:
@@ -113,10 +124,24 @@ def scan(config, db, embedder, report, check_running=lambda: None):
                         emit()
         except OSError as exception:
             complete = False
-            error(relative or config.library, exception)
+            available = available and bool(relative)
+            error(relative or gallery.path, exception)
+
+    def finish(status, message):
+        db.execute("UPDATE galleries SET status=? WHERE id=?", (status, gallery.id))
+        progress["message"] = message
+        emit()
 
     emit()
     walk()
+    if not available:
+        finish("missing", "Folder unavailable; previous records preserved")
+        return False
+    if complete and not seen and not confirm_empty:
+        known = "SELECT 1 FROM images WHERE gallery_id=? LIMIT 1"
+        if db.execute(known, (gallery.id,)).fetchone():
+            finish("empty", "Folder is empty; previous records preserved")
+            return False
     progress.update(
         stage="processing",
         total=len(files),
@@ -147,7 +172,7 @@ def scan(config, db, embedder, report, check_running=lambda: None):
             progress[kind] += 1
         finish_file()
 
-    pipeline = ImagePipeline(config, db, embedder, image_result, check_running)
+    pipeline = ImagePipeline(config, gallery, db, embedder, image_result, check_running)
     pipeline.run(
         path for path in files if PurePosixPath(path).suffix.lower() in SUPPORTED
     )
@@ -156,10 +181,8 @@ def scan(config, db, embedder, report, check_running=lambda: None):
             continue
         check_running()
         size, mtime, digest = 0, "", None
-        parent = str(PurePosixPath(path).parent)
-        folder_id = "root" if parent == "." else opaque("folder:" + parent)
         try:
-            source = config.library / path
+            source = gallery.path / path
             is_video = source.suffix.lower() in SUPPORTED_VIDEOS
             current_fp = video_fp if is_video else fingerprint
             stat = source.lstat()
@@ -167,8 +190,8 @@ def scan(config, db, embedder, report, check_running=lambda: None):
                 raise ValueError("Source changed to a symlink; rescan")
             size, mtime = stat.st_size, str(stat.st_mtime_ns)
             old = db.execute(
-                "SELECT i.*,a.fingerprint,a.cache,a.video_manifest FROM images i LEFT JOIN assets a ON a.id=i.asset_id WHERE i.path=?",
-                (path,),
+                "SELECT i.*,a.fingerprint,a.cache,a.video_manifest FROM images i LEFT JOIN assets a ON a.id=i.asset_id WHERE i.gallery_id=? AND i.path=?",
+                (gallery.id, path),
             ).fetchone()
             if (
                 old
@@ -230,44 +253,24 @@ def scan(config, db, embedder, report, check_running=lambda: None):
                         ),
                     )
                     progress["indexed"] += 1
-                db.execute(
-                    """INSERT INTO images(id,path,folder_id,size,mtime,hash,status,error,asset_id) VALUES (?,?,?,?,?,?,'ready',NULL,?) ON CONFLICT(path) DO UPDATE SET folder_id=excluded.folder_id,size=excluded.size,mtime=excluded.mtime,hash=excluded.hash,status=excluded.status,error=NULL,asset_id=excluded.asset_id""",
-                    (
-                        opaque("image:" + path),
-                        path,
-                        folder_id,
-                        size,
-                        mtime,
-                        digest,
-                        asset_id,
-                    ),
-                )
+                save_image(db, gallery, path, size, mtime, digest, asset_id)
         except ScanCancelled:
             raise
         except Exception as exception:
             error(path, exception)
-            db.execute(
-                """INSERT INTO images(id,path,folder_id,size,mtime,hash,status,error,asset_id) VALUES (?,?,?,?,?,?,'error',?,NULL) ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime=excluded.mtime,hash=excluded.hash,status='error',error=excluded.error,asset_id=NULL""",
-                (
-                    opaque("image:" + path),
-                    path,
-                    folder_id,
-                    size,
-                    mtime,
-                    digest,
-                    str(exception),
-                ),
-            )
+            save_image(db, gallery, path, size, mtime, digest, error=exception)
         finish_file()
     check_running()
     if complete:
         db.execute("BEGIN")
         try:
             db.executemany(
-                "DELETE FROM images WHERE path=?",
+                "DELETE FROM images WHERE gallery_id=? AND path=?",
                 [
-                    (row["path"],)
-                    for row in db.execute("SELECT path FROM images").fetchall()
+                    (gallery.id, row["path"])
+                    for row in db.execute(
+                        "SELECT path FROM images WHERE gallery_id=?", (gallery.id,)
+                    ).fetchall()
                     if row["path"] not in seen
                 ],
             )
@@ -275,7 +278,9 @@ def scan(config, db, embedder, report, check_running=lambda: None):
                 "DELETE FROM folders WHERE id=?",
                 [
                     (row["id"],)
-                    for row in db.execute("SELECT id FROM folders").fetchall()
+                    for row in db.execute(
+                        "SELECT id FROM folders WHERE gallery_id=?", (gallery.id,)
+                    ).fetchall()
                     if row["id"] not in seen_folders
                 ],
             )
@@ -283,8 +288,8 @@ def scan(config, db, embedder, report, check_running=lambda: None):
         except Exception:
             db.execute("ROLLBACK")
             raise
-    progress["message"] = (
-        "Scan finished" if complete else "Scan incomplete; previous records preserved"
+    finish(
+        "ready",
+        "Scan finished" if complete else "Scan incomplete; previous records preserved",
     )
-    emit()
     return complete

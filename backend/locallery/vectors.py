@@ -3,7 +3,7 @@
 import numpy as np
 from usearch.index import Index
 
-from .db import scope_clause, scope_path, vector_batches, vector_from
+from .db import folder_scope, scope_clause, vector_batches, vector_from
 
 
 def new_index(dimensions=768):
@@ -28,27 +28,31 @@ def add_rows(index, rows):
 class Vectors:
     def __init__(self, db):
         self.db = db
-        self.global_index = new_index()
+        self.galleries = {}
         self.scoped = None
 
-    def rebuild(self, progress=lambda count: None):
-        self.global_index = new_index()
+    def rebuild(self, gallery_id, progress=lambda count: None):
+        index = self.galleries[gallery_id] = new_index()
         self.scoped = None
         count = 0
-        for rows in vector_batches(self.db):
-            add_rows(self.global_index, rows)
+        for rows in vector_batches(self.db, (gallery_id, "")):
+            add_rows(index, rows)
             count += len(rows)
             progress(count)
 
-    def search(self, vector, folder_id=None, excluded_key=None, limit=500):
-        path = scope_path(self.db, folder_id)
-        clause, args = scope_clause(path)
+    def remove(self, gallery_id, key):
+        self.scoped = None
+        self.galleries[gallery_id].remove(key)
+
+    def search(self, vector, folder_id, excluded_key=None, limit=500):
+        scope = gallery_id, path = folder_scope(self.db, folder_id)
+        clause, args = scope_clause(scope)
         count = self.db.execute(
             f"SELECT count(*) FROM images i WHERE i.status='ready'{clause}", args
         ).fetchone()[0]
         best = []
         if count <= 10000:
-            for rows in vector_batches(self.db, path):
+            for rows in vector_batches(self.db, scope):
                 scores = np.stack([vector_from(row["vector"]) for row in rows]) @ vector
                 best.extend(
                     (row["key"], float(score))
@@ -56,13 +60,13 @@ class Vectors:
                     if row["key"] != excluded_key
                 )
         else:
-            index = self.global_index
+            index = self.galleries[gallery_id]
             if path:
-                if self.scoped is None or self.scoped[0] != path:
+                if self.scoped is None or self.scoped[0] != scope:
                     scoped = new_index()
-                    for rows in vector_batches(self.db, path):
+                    for rows in vector_batches(self.db, scope):
                         add_rows(scoped, rows)
-                    self.scoped = (path, scoped)
+                    self.scoped = (scope, scoped)
                 index = self.scoped[1]
             matches = index.search(vector, min(count, limit * 2 + 1), threads=1)
             for key in matches.keys:

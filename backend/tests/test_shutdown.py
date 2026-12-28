@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import uvicorn
 import locallery.server as server
-from locallery.config import Config
+from locallery.config import Config, Gallery
 mode = sys.argv[4].removeprefix("double-")
 server.SHUTDOWN_TIMEOUT = 1.5
 
@@ -44,7 +44,7 @@ if mode == 'prepare':
         return original_run([sys.executable, '-c', child, sys.argv[2]], timeout, check_running)
     images.run_command = slow_encoder
 
-app = server.create_app(Config(Path(sys.argv[1]), Path(sys.argv[2]), batch_size=3 if mode in ('batch-inference', 'prepare') else 'auto'), Embedder)
+app = server.create_app(Config((Gallery(Path(sys.argv[1]), "Library"),), Path(sys.argv[2]), batch_size=3 if mode in ('batch-inference', 'prepare') else 'auto'), Embedder)
 runner = getattr(server, 'GalleryServer', uvicorn.Server)
 try:
     runner(uvicorn.Config(app, host='127.0.0.1', port=int(sys.argv[3]),
@@ -88,7 +88,7 @@ def test_ctrl_c_closes_sse_and_stops_scan(tmp_path, mode):
             HARNESS.split("app = server.create_app", 1)[0]
             + """
 def create_app():
-    return server.create_app(Config(Path(sys.argv[1]), Path(sys.argv[2])), Embedder)
+    return server.create_app(Config((Gallery(Path(sys.argv[1]), "Library"),), Path(sys.argv[2])), Embedder)
 
 if __name__ == '__main__':
     from uvicorn.supervisors import ChangeReload

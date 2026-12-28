@@ -9,7 +9,7 @@
   <br />
   Search your local library with a few words, find similar images, and rediscover old favorites.
   <br />
-  Your media stays on your machine, and your original files stay untouched.
+  Your media stays on your machine, and your original files stay untouched unless you move duplicates to the Trash.
 </p>
 
 <p align="center">
@@ -29,6 +29,8 @@
 - **Find more like a favorite.** Choose **Find similar** on an image, then refine your search with text.
 - **Rediscover your library.** Explore automatically grouped photos and videos in **Discover**.
 - **Keep your folders.** Browse everything together or search a folder and its subfolders.
+- **Open several galleries.** Keep separate folders apart, each with its own search, Discover, and history.
+- **Find duplicates.** Look within one folder or compare two side by side, and move the copies you don’t need to the Trash.
 - **Enjoy photos and videos together.** View images, play videos, and open the original files.
 - **Pick up where you left off.** Revisit your latest 50 searches, saved in your browser.
 - **Keep it local.** Search runs on your machine using [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2). Your index and previews stay local too.
@@ -73,7 +75,13 @@ To choose a folder directly:
 bun run start --library /path/to/photos
 ```
 
-> Locallery is intended for one person on localhost. It has no built-in authentication. Requests from other websites are rejected; open it by IP address, `localhost`, or the exact name set as `server.host`.
+To open several folders as separate galleries, repeat `--library`. To open one _alongside_ your configured galleries for a single run, use `--add-library`:
+
+```sh
+bun run start --add-library /mnt/usb/photos
+```
+
+> Locallery is intended for one person on localhost. It has no built-in authentication, so if you set `server.host` to make it reachable from your network, anyone there can browse your media and move files to the Trash. Requests from other websites are rejected; open it by IP address, `localhost`, or the exact name set as `server.host`.
 
 <details>
 <summary><strong>CPU and GPU installation options</strong></summary>
@@ -122,7 +130,17 @@ video:
   enabled: false
 ```
 
-`--library` overrides `library.path` for that run without changing the config. Relative library paths resolve against the working directory. Data always goes in `<working-directory>/.locallery/data`, even when the album is elsewhere. `LOCALLERY_HOME` overrides the global config directory.
+To open several galleries, list them instead of `path`. A name is optional:
+
+```yaml
+library:
+  galleries:
+    - path: /photos/family
+      name: Family
+    - path: /mnt/backup
+```
+
+A local `library` section replaces the global one. One gallery cannot be inside another. `--library` overrides the configured galleries for that run and `--add-library` adds to them; neither changes the config. Relative library paths resolve against the working directory. Data always goes in `<working-directory>/.locallery/data`, even when the album is elsewhere. `LOCALLERY_HOME` overrides the global config directory.
 
 <details>
 <summary><strong>Default settings</strong></summary>
@@ -168,6 +186,20 @@ Image preparation overlaps batched inference. Failed batches are split to isolat
 
 </details>
 
+## Finding duplicates
+
+Open **Duplicates** and choose where to look. **One folder** finds images repeated within a folder. **Two folders** compares folders from the same or different galleries, with one column for each. Subfolders are included; videos are not compared. Matching images appear in groups:
+
+| Label                | Meaning                                                                                      |
+| -------------------- | -------------------------------------------------------------------------------------------- |
+| **Identical file**   | Every byte is the same, including metadata.                                                  |
+| **Identical pixels** | The full-resolution pictures are the same as drawn. Metadata such as date or GPS may differ. |
+| **Very similar**     | The search embeddings are close. It may be an edited copy, or just the next shot of a burst. |
+
+The similarity slider only affects **Very similar** matches; identical ones always appear. The default of 0.98 finds light recompression. Lower values find more resized or heavily compressed copies, but also more look-alikes.
+
+With two folders, each column’s button steps through **Select identical**, **Select all**, and **Select none**. With one folder, the first step is **Select extra copies**, which leaves the first listed image of each identical set unselected. **Move to Trash** asks for confirmation and warns you when no copy would remain. Just before moving a file, Locallery checks that it hasn’t changed since the comparison, and that the copy you kept still exists unchanged. Files are never deleted permanently: if the system Trash can’t take one, it stays where it is.
+
 ## Media and storage
 
 **Images:** JPEG, PNG, WebP, AVIF, first-frame GIF, and first-page TIFF.
@@ -179,7 +211,11 @@ Image preparation overlaps batched inference. Failed batches are split to isolat
 
 SQLite stores metadata and embeddings. cjpegli creates oriented JPEG previews capped at 1,280 pixels without upscaling; the same previews are used for inference. Symlinks and `.locallery` directories are skipped. Files and folders whose names are not valid UTF-8 are listed as scan errors and left out until renamed. Unreadable color profiles are ignored, and 16-bit grayscale is scaled to 8 bits.
 
-Scans detect changes by path, size, and modification time, then hash new or changed files to reuse duplicate content. Completed results persist as scanning proceeds. Removed files are reconciled after a complete traversal; interrupted scans retry remaining work on the next launch. There is no file watcher or periodic scan. Unused preview files are retained; automatic cache cleanup is not implemented.
+Scans detect changes by path, size, and modification time, then hash new or changed files to reuse duplicate content. Completed results persist as scanning proceeds. Removed files are reconciled after a complete traversal; interrupted scans retry remaining work on the next launch. There is no file watcher or periodic scan.
+
+All galleries share one index in `.locallery/data`, so identical files are embedded once. Galleries you don’t open in a run keep their records. If a gallery’s folder can’t be read, or suddenly has no media (such as an unmounted drive), its records are kept and it is marked unavailable until the folder returns or you confirm it is empty. Trash folders are not indexed.
+
+Rescanning covers the current gallery. It removes records of deleted files but keeps their previews and embeddings for reuse. **Clean up index** in the sidebar removes this unused data, and lets you forget galleries that are not open. It never touches your media.
 
 </details>
 
@@ -240,9 +276,13 @@ For CUDA:
 <details>
 <summary><strong>Verification and known limitations</strong></summary>
 
+Gallery and duplicate tests cover separate and unavailable galleries, matching, pixel comparison, Trash safeguards, and index cleanup, using fake embedders and a fake Trash. The Duplicates page (one and two folders), gallery switching, an empty gallery, index cleanup, and moving files to the real Trash on Linux were also checked in a browser with the actual model on CUDA (bfloat16), using about 20 small files. Large comparisons and other operating systems have not been checked. Animations, high-bit-depth AVIF, and images with 16 or more bits per colour channel are never labelled **Identical pixels**, because they cannot be compared in full (16-bit grayscale can).
+
+In a CPU test with ten photos, similarity was 1.000 for lossless copies, 0.985–0.999 for JPEG quality 90, and 0.946–0.994 at half size. Different frames of one video scored 0.970–0.996, so similarity alone cannot tell copies from bursts.
+
 Regression tests cover non-UTF-8 names, unusual color profiles, 16-bit grayscale, videos with longer audio or non-square pixels, request origins, preview revalidation, Ctrl+C through the Bun launcher, and abandoning a search. They use fake embedders. The current preprocessing version was also checked on CPU with the actual model: four photos and one short video were indexed, searched, and reused on rescan. Embeddings of six photos and three text queries matched those from before the dependency upgrade (cosine similarity above 0.999999), with both PyTorch 2.11 and 2.16.
 
-CPU float32 has been checked with real photos and short videos; cached model loading was verified without network access. Batched photo embeddings matched individual results above 0.9999 cosine similarity. GPU/MPS inference and bfloat16 equivalence have not been verified. Installer checks cover CPU/CUDA selection, interactive prompts, missing dependencies, and launches from another directory using fake dependency commands; CUDA installation was not exercised on this host. The CPU indexing benchmark used nine photos under concurrent load, so it does not establish a general speedup. Search uses approximate ranking above 10,000 eligible files; retrieval quality on very large real libraries remains unverified.
+CPU float32 has been checked with real photos and short videos; cached model loading was verified without network access. Batched photo embeddings matched individual results above 0.9999 cosine similarity. MPS inference and bfloat16 equivalence have not been verified; CUDA has only been checked with small libraries. Installer checks cover CPU/CUDA selection, interactive prompts, missing dependencies, and launches from another directory using fake dependency commands; CUDA installation was not exercised on this host. The CPU indexing benchmark used nine photos under concurrent load, so it does not establish a general speedup. Search uses approximate ranking above 10,000 eligible files; retrieval quality on very large real libraries remains unverified.
 
 </details>
 

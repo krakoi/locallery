@@ -1,15 +1,14 @@
 import time
-from dataclasses import replace
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from locallery.config import Config, read_config
-from locallery.db import open_database
+from locallery.config import Config, Gallery, read_config
+from locallery.db import folder_id, image_id, open_database
 from locallery.embedding import Embedder, normalize
 from locallery.groups import generate_groups
 from locallery.images import make_preview
-from locallery.indexer import opaque, scan
+from locallery.indexer import scan
 from locallery.server import create_app
 from locallery.service import Service
 from locallery.vectors import Vectors
@@ -47,7 +46,7 @@ class FakeEmbedder:
 def library(tmp_path):
     source, storage = tmp_path / "source", tmp_path / "data"
     source.mkdir()
-    config = Config(source, storage)
+    config = Config((Gallery(source, "Library"),), storage)
     db = open_database(config)
     embedder = FakeEmbedder()
     yield config, db, embedder
@@ -55,7 +54,7 @@ def library(tmp_path):
 
 
 def image(config, path, color="red", size=(32, 24)):
-    file = config.library / path
+    file = config.galleries[0].path / path
     file.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", size, color).save(file)
     return file
@@ -64,14 +63,14 @@ def image(config, path, color="red", size=(32, 24)):
 def rescan(library):
     config, db, embedder = library
     progress = []
-    complete = scan(config, db, embedder, progress.append)
+    complete = scan(config, config.galleries[0], db, embedder, progress.append)
     return complete, progress[-1]
 
 
 def test_configuration_bootstrap_and_legacy_settings(tmp_path):
     global_dir = tmp_path / "global"
     config = read_config(tmp_path, global_dir)
-    assert config.library == tmp_path
+    assert config.galleries[0].path == tmp_path
     assert config.storage == tmp_path / ".locallery/data"
     assert (global_dir / "config.yml").exists()
     assert not (tmp_path / ".locallery/config.yml").exists()
@@ -79,7 +78,7 @@ def test_configuration_bootstrap_and_legacy_settings(tmp_path):
     local.write_text(
         "library:\n  path: photos\nembedding:\n  base_url: http://127.0.0.1:4096/v1\n  device: cpu\n"
     )
-    assert read_config(tmp_path, global_dir).library == tmp_path / "photos"
+    assert read_config(tmp_path, global_dir).galleries[0].path == tmp_path / "photos"
     local.write_text("embedding:\n  dtype: float16\n")
     with pytest.raises(ValueError, match="float16"):
         read_config(tmp_path, global_dir)
@@ -111,7 +110,7 @@ def test_incremental_source_preservation_and_restart(library):
     restarted = open_database(config)
     try:
         fresh = FakeEmbedder()
-        scan(config, restarted, fresh, lambda progress: None)
+        scan(config, config.galleries[0], restarted, fresh, lambda progress: None)
         assert fresh.calls == []
     finally:
         restarted.close()
@@ -122,7 +121,7 @@ def test_changes_duplicates_removals_and_interrupted_scan(library):
     original = image(config, "red.png")
     rescan(library)
     image(config, "red.png", "blue")
-    duplicate = config.library / "copy.png"
+    duplicate = config.galleries[0].path / "copy.png"
     duplicate.write_bytes(original.read_bytes())
     assert rescan(library)[1]["indexed"] == 1
     assert len(embedder.calls) == 2
@@ -141,20 +140,21 @@ def test_unreadable_failure_retry_and_unavailable_root(library):
     assert rescan(library)[1]["failed"] == 1
     embedder.fail = False
     assert rescan(library)[1]["failed"] == 0
-    (config.library / "bad.png").write_text("not an image")
+    (config.galleries[0].path / "bad.png").write_text("not an image")
     assert rescan(library)[1]["failed"] == 1
-    missing = replace(config, library=config.library / "unmounted")
-    assert not scan(missing, db, embedder, lambda progress: None)
+    gallery = config.galleries[0]
+    gallery.path.rename(gallery.path.with_name("unmounted"))
+    assert not rescan(library)[0]
     assert db.execute("SELECT count(*) FROM images").fetchone()[0] == 2
 
 
 def test_fingerprint_change_and_exclusions(library):
     config, db, embedder = library
     source = image(config, "red.png")
-    hidden = config.library / ".locallery"
+    hidden = config.galleries[0].path / ".locallery"
     hidden.mkdir()
     (hidden / "ignored.png").write_bytes(source.read_bytes())
-    (config.library / "link.png").symlink_to(source)
+    (config.galleries[0].path / "link.png").symlink_to(source)
     assert rescan(library)[1]["indexed"] == 1
     embedder.fingerprint = "python-fixture-v2"
     assert rescan(library)[1]["indexed"] == 1
@@ -163,7 +163,7 @@ def test_fingerprint_change_and_exclusions(library):
 
 def test_orientation_and_no_upscale(library):
     config, _, _ = library
-    source = config.library / "oriented.jpg"
+    source = config.galleries[0].path / "oriented.jpg"
     exif = Image.Exif()
     exif[274] = 6
     Image.new("RGB", (60, 30), "red").save(source, exif=exif)
@@ -184,22 +184,37 @@ def test_descendant_scope_reference_refinement_and_groups(library):
         image(config, path, color)
     rescan(library)
     vectors = Vectors(db)
-    vectors.rebuild()
-    matches = vectors.search(embedder.embed(query="red"), opaque("folder:trip"))
+    vectors.rebuild(config.galleries[0].id)
+    matches = vectors.search(
+        embedder.embed(query="red"), folder_id(config.galleries[0].id, "trip")
+    )
     paths = {
         db.execute("SELECT path FROM images WHERE key=?", (key,)).fetchone()[0]
         for key, _ in matches
     }
     assert paths == {"trip/red.png", "trip/sub/blue.png"}
-    assert len(vectors.search(embedder.embed(query="red"), opaque("folder:📷"))) == 1
+    assert (
+        len(
+            vectors.search(
+                embedder.embed(query="red"), folder_id(config.galleries[0].id, "📷")
+            )
+        )
+        == 1
+    )
     service = Service(config, lambda progress: None)
     service.db, service.vectors, service.embedder = db, vectors, embedder
     service.progress["stage"] = "ready"
-    reference = opaque("image:trip/red.png")
-    results = service.search({"referenceImageId": reference, "query": "blue"})
+    reference = image_id(config.galleries[0].id, "trip/red.png")
+    results = service.search(
+        {
+            "galleryId": config.galleries[0].id,
+            "referenceImageId": reference,
+            "query": "blue",
+        }
+    )
     assert all(item["id"] != reference for item in results["items"])
     assert embedder.calls[-1][0] == "blue" and embedder.calls[-1][1].endswith(".jpg")
-    generate_groups(db, lambda done, total: None)
+    generate_groups(db, config.galleries[0].id, lambda done, total: None)
     assert (
         db.execute("SELECT count(*) FROM images WHERE group_id IS NOT NULL").fetchone()[
             0
@@ -207,13 +222,20 @@ def test_descendant_scope_reference_refinement_and_groups(library):
         == 4
     )
     before = [tuple(row) for row in db.execute("SELECT * FROM groups ORDER BY id")]
-    generate_groups(db, lambda done, total: None)
+    generate_groups(db, config.galleries[0].id, lambda done, total: None)
     assert before == [
         tuple(row) for row in db.execute("SELECT * FROM groups ORDER BY id")
     ]
-    assert service.get_images(1, 2)["total"] == 4
-    assert len(service.get_images(2, 2)["items"]) == 2
-    assert len(service.get_images(1, 96, opaque("folder:trip"))["items"]) == 1
+    assert service.get_images(config.galleries[0].id, 1, 2)["total"] == 4
+    assert len(service.get_images(config.galleries[0].id, 2, 2)["items"]) == 2
+    assert (
+        len(
+            service.get_images(
+                config.galleries[0].id, 1, 96, folder_id(config.galleries[0].id, "trip")
+            )["items"]
+        )
+        == 1
+    )
 
 
 def test_normalize():
@@ -226,13 +248,14 @@ def test_normalize():
 def test_http_blocking_contract_rescan_errors_and_pagination(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    config = Config(source, tmp_path / "data")
+    config = Config((Gallery(source, "Library"),), tmp_path / "data")
     image(config, "red.png")
 
     class SlowEmbedder(FakeEmbedder):
         def load(self):
             time.sleep(0.15)
 
+    gallery = config.galleries[0].id
     app = create_app(config, SlowEmbedder)
     with TestClient(app, base_url="http://localhost") as client:
         assert client.get("/api/status").json()["busy"]
@@ -242,7 +265,7 @@ def test_http_blocking_contract_rescan_errors_and_pagination(tmp_path):
         while client.get("/api/status").json()["busy"] and time.monotonic() < deadline:
             time.sleep(0.02)
         assert client.get("/api/status").json()["stage"] == "ready"
-        response = client.get("/api/images?pageSize=1").json()
+        response = client.get(f"/api/images?galleryId={gallery}&pageSize=1").json()
         assert response["total"] == 1 and response["pageSize"] == 1
         reference = response["items"][0]["id"]
         assert (
@@ -250,17 +273,26 @@ def test_http_blocking_contract_rescan_errors_and_pagination(tmp_path):
             == "image/jpeg"
         )
         assert client.get(f"/api/images/{reference}/original").status_code == 200
-        assert client.post("/api/search", json={"query": "red"}).json()["total"] == 1
         assert (
-            client.post("/api/search", json={"referenceImageId": reference}).json()[
-                "total"
-            ]
+            client.post(
+                "/api/search", json={"galleryId": gallery, "query": "red"}
+            ).json()["total"]
+            == 1
+        )
+        assert (
+            client.post(
+                "/api/search",
+                json={"galleryId": gallery, "referenceImageId": reference},
+            ).json()["total"]
             == 0
         )
         assert client.post("/api/search", content="[]").status_code == 400
         assert client.post("/api/search", content="x" * 10001).status_code == 413
         assert client.get("/api/images?page=0").status_code == 400
-        assert client.get("/api/images?folderId=missing").status_code == 404
+        assert (
+            client.get(f"/api/images?galleryId={gallery}&folderId=missing").status_code
+            == 404
+        )
         assert client.post("/api/rescan").status_code == 202
 
 
@@ -305,7 +337,10 @@ def test_scoped_approximate_ranking(library):
     rng = np.random.default_rng(42)
     vectors = rng.standard_normal((10020, 768), dtype=np.float32)
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
-    db.execute("INSERT INTO folders VALUES ('scope','scope','root','scope')")
+    db.execute(
+        "INSERT INTO folders VALUES ('scope',?,'scope',NULL,'scope')",
+        (config.galleries[0].id,),
+    )
     db.execute("BEGIN")
     for index, vector in enumerate(vectors):
         db.execute(
@@ -314,12 +349,18 @@ def test_scoped_approximate_ranking(library):
         )
         path = f"scope/{index}.jpg" if index < 10010 else f"scope-other/{index}.jpg"
         db.execute(
-            "INSERT INTO images(id,path,folder_id,size,mtime,status,asset_id) VALUES (?,?,?,1,'1','ready',?)",
-            (str(index), path, "scope" if index < 10010 else "root", str(index)),
+            "INSERT INTO images(id,gallery_id,path,folder_id,size,mtime,status,asset_id) VALUES (?,?,?,?,1,'1','ready',?)",
+            (
+                str(index),
+                config.galleries[0].id,
+                path,
+                "scope" if index < 10010 else "root",
+                str(index),
+            ),
         )
     db.execute("COMMIT")
     ranking = Vectors(db)
-    ranking.rebuild()
+    ranking.rebuild(config.galleries[0].id)
     actual = ranking.search(vectors[0], "scope", limit=10)
     exact = set((np.argsort(-(vectors[:10010] @ vectors[0]))[:10] + 1).tolist())
     assert len(exact & {key for key, _ in actual}) >= 8
@@ -380,7 +421,12 @@ def test_model_load_pins_processor_and_weights_to_same_commit(
     monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", load_processor)
     monkeypatch.setattr(transformers.AutoModel, "from_pretrained", load_model)
     embedder = Embedder(
-        Config(tmp_path, tmp_path / "data", device="cpu", cache_dir=cache_dir)
+        Config(
+            (Gallery(tmp_path, "Library"),),
+            tmp_path / "data",
+            device="cpu",
+            cache_dir=cache_dir,
+        )
     )
     embedder.load()
     assert calls == [("config", commit), ("processor", commit), ("model", commit)]
@@ -421,12 +467,12 @@ def test_startup_library_selection_is_persisted(tmp_path, monkeypatch):
     selected = tmp_path / "photos with spaces"
     selected.mkdir()
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("LOCALLERY_LIBRARY", raising=False)
+    monkeypatch.delenv("LOCALLERY_LIBRARIES", raising=False)
     monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr("builtins.input", lambda: selected.name)
     assert choose_library() == selected
     config = read_config(tmp_path, tmp_path / "global")
-    assert config.library == selected
+    assert config.galleries[0].path == selected
     assert config.storage == tmp_path / ".locallery" / "data"
     local = tmp_path / ".locallery" / "config.yaml"
     saved = local.read_text()
@@ -438,7 +484,7 @@ def test_startup_library_selection_is_persisted(tmp_path, monkeypatch):
 
     monkeypatch.setattr("builtins.input", unexpected_prompt)
     assert choose_library() is None
-    assert read_config(tmp_path, tmp_path / "global").library == selected
+    assert read_config(tmp_path, tmp_path / "global").galleries[0].path == selected
     assert local.read_text() == saved
 
 
@@ -465,7 +511,7 @@ def test_existing_local_directory_skips_prompt(tmp_path, monkeypatch, filename):
     from locallery.config import choose_library
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("LOCALLERY_LIBRARY", raising=False)
+    monkeypatch.delenv("LOCALLERY_LIBRARIES", raising=False)
     monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
 
     def unexpected_prompt():
@@ -480,7 +526,7 @@ def test_existing_local_directory_skips_prompt(tmp_path, monkeypatch, filename):
         )
     assert choose_library() is None
     config = read_config(tmp_path, tmp_path / "global")
-    assert config.library == (tmp_path / "photos" if filename else tmp_path)
+    assert config.galleries[0].path == (tmp_path / "photos" if filename else tmp_path)
     assert config.port == (3456 if filename else 3000)
     assert sorted(p.name for p in local.glob("config.*")) == (
         [filename] if filename else []
@@ -489,12 +535,15 @@ def test_existing_local_directory_skips_prompt(tmp_path, monkeypatch, filename):
 
 
 def test_local_yaml_precedes_yml(tmp_path, monkeypatch):
-    monkeypatch.delenv("LOCALLERY_LIBRARY", raising=False)
+    monkeypatch.delenv("LOCALLERY_LIBRARIES", raising=False)
     local = tmp_path / ".locallery"
     local.mkdir()
     (local / "config.yml").write_text("library:\n  path: older\n")
     (local / "config.yaml").write_text("library:\n  path: preferred\n")
-    assert read_config(tmp_path, tmp_path / "global").library == tmp_path / "preferred"
+    assert (
+        read_config(tmp_path, tmp_path / "global").galleries[0].path
+        == tmp_path / "preferred"
+    )
 
 
 @pytest.mark.parametrize(
@@ -506,7 +555,7 @@ def test_model_cache_path_resolution(tmp_path, monkeypatch, value):
     import yaml
     from locallery.config import SOURCE_ROOT
 
-    monkeypatch.delenv("LOCALLERY_LIBRARY", raising=False)
+    monkeypatch.delenv("LOCALLERY_LIBRARIES", raising=False)
     global_dir = tmp_path / "global"
     global_dir.mkdir()
     config_file = global_dir / "config.yml"

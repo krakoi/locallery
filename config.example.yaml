@@ -1,6 +1,12 @@
 # Optional <cwd>/.locallery/config.yml; library paths resolve against the working directory.
 library:
   path: ./test/media
+# Or open several separate galleries instead of one path:
+# library:
+#   galleries:
+#     - path: /photos/family
+#       name: Family               # Optional; defaults to the folder's name
+#     - path: /mnt/backup
 # Shared defaults live in ~/.locallery/config.yml.
 # server:
 #   port: 3000

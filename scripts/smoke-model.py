@@ -6,13 +6,14 @@ Run: .venv/bin/python scripts/smoke-model.py /path/to/photos
 import sys
 from pathlib import Path
 
-from locallery.config import Config
+from locallery.config import Config, Gallery
 from locallery.service import Service
 
 source = Path(sys.argv[1]).resolve()
 storage = Path(".test-artifacts/python-real-model").resolve()
+gallery = Gallery(source, source.name)
 service = Service(
-    Config(source, storage),
+    Config((gallery,), storage),
     lambda progress: (
         print(progress["stage"], progress["message"], flush=True)
         if not progress["busy"]
@@ -27,15 +28,21 @@ try:
         raise RuntimeError(str(service.progress["errors"]))
     print("First scan:", service.progress)
     for query in ("a cat", "a bowl of soup"):
-        result = service.search({"query": query})
+        result = service.search({"galleryId": gallery.id, "query": query})
         print(
             query,
             [(item["path"], round(item["score"], 3)) for item in result["items"][:3]],
         )
-    items = service.get_images(1, 1)["items"]
+    items = service.get_images(gallery.id, 1, 1)["items"]
     if items:
         reference = items[0]["id"]
-        refined = service.search({"referenceImageId": reference, "query": "a cat"})
+        refined = service.search(
+            {
+                "galleryId": gallery.id,
+                "referenceImageId": reference,
+                "query": "a cat",
+            }
+        )
         assert all(item["id"] != reference for item in refined["items"])
         print("Refinement returned", refined["total"], "results")
     service.rescan()

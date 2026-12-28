@@ -7,7 +7,8 @@ const image = (id: string) => ({
   id,
   name: `${id}.png`,
   path: `${id}.png`,
-  folderId: 'root',
+  galleryId: 'one',
+  folderId: 'one',
   width: 10,
   height: 10,
   mediaType: 'image',
@@ -21,15 +22,59 @@ const ready = {
   failed: 0,
   errors: [],
 };
-const responses: Record<string, unknown> = {
-  '/api/folders': [
-    { id: 'root', name: 'Library', path: '', parentId: null, count: 2 },
+const galleries = [
+  { id: 'one', name: 'Family', path: '/family', status: 'ready', count: 2 },
+  { id: 'two', name: 'Backup', path: '/backup', status: 'ready', count: 2 },
+  { id: 'three', name: 'Drive', path: '/drive', status: 'empty', count: 9 },
+];
+const duplicate = (id: string, match: string, copies: string[] = []) => ({
+  ...image(id),
+  match,
+  copies,
+  hash: `hash-${match === 'file' ? 'same' : id}`,
+  size: 1000,
+  originalWidth: 40,
+  originalHeight: 30,
+});
+const comparison = {
+  leftCount: 2,
+  rightCount: 2,
+  groups: [
+    {
+      id: 'a',
+      left: [duplicate('a', 'file', ['c'])],
+      right: [duplicate('c', 'file', ['a'])],
+    },
+    {
+      id: 'b',
+      left: [duplicate('b', 'similar')],
+      right: [duplicate('d', 'similar')],
+    },
   ],
+};
+const responses: Record<string, unknown> = {
+  '/api/galleries': galleries,
+  '/api/folders': [
+    { id: 'one', name: 'Family', path: '', parentId: null, count: 2 },
+  ],
+  '/api/duplicates': comparison,
+  '/api/trash': { trashed: ['c'], failed: [] },
+  '/api/rescan': { accepted: true },
+  '/api/index': {
+    galleries: [
+      { id: 'x', name: 'Old', path: '/old', count: 1, bytes: 1000 },
+      { id: 'y', name: 'Older', path: '/older', count: 1, bytes: 2000 },
+    ],
+    shared: [{ galleryIds: ['x', 'y'], bytes: 4000 }],
+    unusedBytes: 0,
+  },
+  '/api/index/cleanup': { galleries: [], shared: [], unusedBytes: 0 },
   '/api/groups': [],
   '/api/images': { items: [image('a'), image('b')], total: 2 },
 };
 
 let finishSearch: () => void;
+let requests: { url: string; body?: unknown }[] = [];
 let app: Record<string, unknown>;
 let svelte: typeof import('svelte');
 const originalFetch = globalThis.fetch;
@@ -70,7 +115,9 @@ beforeAll(async () => {
     }
     close() {}
   } as unknown as typeof EventSource;
-  globalThis.fetch = (async (url: string) => {
+  globalThis.fetch = (async (url: string, options?: RequestInit) => {
+    const body = options?.body;
+    requests.push({ url, body: body && JSON.parse(String(body)) });
     if (url === '/api/search') {
       await new Promise<void>((resolve) => (finishSearch = resolve));
       return Response.json({ items: [image('a')], total: 1 });
@@ -81,6 +128,8 @@ beforeAll(async () => {
 });
 
 async function open() {
+  requests = [];
+  localStorage.clear();
   const { default: App } = await import('../src/frontend/App.svelte');
   app = svelte.mount(App, { target: document.body });
   for (let i = 0; i < 100 && !document.querySelector('.image-card'); i++) {
@@ -150,4 +199,134 @@ test('clicking outside the viewer closes it, clicking inside does not', async ()
   click(20, 150);
   await settle();
   expect(document.querySelector('dialog')).toBeNull();
+});
+
+const button = (text: string) => {
+  const match = [...document.querySelectorAll('button')].find((element) =>
+    element.textContent?.includes(text),
+  );
+  if (!match) {
+    throw new Error(`Missing button ${text}`);
+  }
+  return match;
+};
+const sent = (url: string) =>
+  requests.filter((request) => request.url === url).map((r) => r.body);
+
+test('switching galleries loads the other gallery and is remembered', async () => {
+  await open();
+  const select = find<HTMLSelectElement>('.gallery-switcher select');
+  expect([...select.options].map((option) => option.disabled)).toEqual([
+    false,
+    false,
+    true,
+  ]);
+  requests = [];
+  select.value = 'two';
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  await settle();
+  expect(requests.map((request) => request.url)).toContain(
+    '/api/images?galleryId=two&page=1&pageSize=96',
+  );
+  expect(localStorage.getItem('locallery.gallery.v1')).toBe('two');
+});
+
+test('a suddenly empty gallery is only cleared on request', async () => {
+  await open();
+  expect(find('.gallery-notice').textContent).toContain('Drive is unavailable');
+  button('really empty').click();
+  await settle();
+  expect(sent('/api/rescan')).toEqual([
+    { galleryId: 'three', confirmEmpty: true },
+  ]);
+});
+
+test('one folder is compared with itself and listed once', async () => {
+  await open();
+  button('Duplicates').click();
+  await settle();
+  button('One folder').click();
+  await settle();
+  expect(document.querySelectorAll('.compare-form fieldset').length).toBe(1);
+  find('.compare-form').dispatchEvent(
+    new Event('submit', { bubbles: true, cancelable: true }),
+  );
+  await settle();
+  expect(sent('/api/duplicates')).toEqual([
+    { leftFolderId: 'one', rightFolderId: 'one', threshold: 0.98 },
+  ]);
+  expect(document.querySelectorAll('.duplicate-header > div').length).toBe(1);
+});
+
+test('duplicates are selected per column and trashed after confirmation', async () => {
+  await open();
+  button('Duplicates').click();
+  await settle();
+  find('.compare-form').dispatchEvent(
+    new Event('submit', { bubbles: true, cancelable: true }),
+  );
+  await settle();
+  expect(sent('/api/duplicates')).toEqual([
+    { leftFolderId: 'one', rightFolderId: 'two', threshold: 0.98 },
+  ]);
+  const right = () =>
+    find<HTMLButtonElement>('.duplicate-header > div:last-child button');
+  const ticked = () =>
+    [...document.querySelectorAll('.duplicate.ticked strong')].map(
+      (element) => element.textContent,
+    );
+  const labels = [];
+  for (const expected of [['c.png'], ['c.png', 'd.png'], [], ['c.png']]) {
+    labels.push(right().textContent?.trim());
+    right().click();
+    await settle();
+    expect(ticked()).toEqual(expected);
+  }
+  expect(labels).toEqual([
+    'Select identical',
+    'Select all',
+    'Select none',
+    'Select identical',
+  ]);
+  button('Move to Trash…').click();
+  await settle();
+  expect(sent('/api/trash')).toEqual([]);
+  expect(find('.panel-dialog').textContent).toContain('Move 1 image');
+  find('.panel-dialog .danger').click();
+  await settle();
+  expect(sent('/api/trash')).toEqual([
+    {
+      items: [
+        {
+          id: 'c',
+          hash: 'hash-same',
+          keep: [{ id: 'a', hash: 'hash-same' }],
+        },
+      ],
+    },
+  ]);
+  expect(document.querySelectorAll('.duplicate-groups > li').length).toBe(1);
+  expect(document.querySelector('.selection-bar')).toBeNull();
+});
+
+test('index cleanup counts shared data and forgets only chosen galleries', async () => {
+  await open();
+  button('Clean up index').click();
+  await settle();
+  const free = () => button('Free ') as HTMLButtonElement;
+  expect(free().disabled).toBe(true);
+  const boxes = document.querySelectorAll<HTMLInputElement>(
+    '.cleanup-list input',
+  );
+  boxes[0].click();
+  await settle();
+  expect(free().textContent).toContain('1.0 KB');
+  boxes[1].click();
+  await settle();
+  expect(free().textContent).toContain('7.0 KB');
+  boxes[1].click();
+  await settle();
+  free().click();
+  await settle();
+  expect(sent('/api/index/cleanup')).toEqual([{ galleryIds: ['x'] }]);
 });

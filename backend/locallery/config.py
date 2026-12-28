@@ -1,8 +1,10 @@
 """Global defaults and working-directory library configuration."""
 
+import hashlib
+import json
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -10,6 +12,9 @@ import yaml
 from .videos import VideoSettings
 
 PREPROCESS = "pillow-jpegli-q90-srgb-white-oriented-fit1280-v2"
+# JSON lists of folders chosen at launch, inherited by reload workers.
+LIBRARY_VARIABLE = "LOCALLERY_LIBRARIES"
+ADDED_LIBRARY_VARIABLE = "LOCALLERY_ADDED_LIBRARIES"
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 DEFAULTS = {
     "server": {"host": "127.0.0.1", "port": 3000},
@@ -32,8 +37,19 @@ DEFAULTS = {
 
 
 @dataclass(frozen=True)
+class Gallery:
+    path: Path
+    name: str
+
+    @property
+    def id(self):
+        """Stable across runs and config order, so records survive both."""
+        return hashlib.sha256(f"gallery:{self.path}".encode()).hexdigest()[:24]
+
+
+@dataclass(frozen=True)
 class Config:
-    library: Path
+    galleries: tuple[Gallery, ...]
     storage: Path
     host: str = "127.0.0.1"
     port: int = 3000
@@ -79,8 +95,59 @@ def global_config_directory() -> Path:
     return Path(os.environ.get("LOCALLERY_HOME", Path.home() / ".locallery")).absolute()
 
 
-def library_setting(raw):
-    return mapping(raw.get("library"), "library").get("path")
+def library_entries(raw):
+    """Configured (path, name) pairs, or None when the file sets no library."""
+    library = mapping(raw.get("library"), "library")
+    if unknown := set(library) - {"path", "galleries"}:
+        raise ValueError(f"Unknown library settings: {', '.join(sorted(unknown))}")
+    if "path" in library and "galleries" in library:
+        raise ValueError("Set either library.path or library.galleries, not both")
+    if "path" in library:
+        return [(library["path"], None)]
+    if "galleries" not in library:
+        return None
+    entries = library["galleries"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("library.galleries must be a nonempty list")
+    result = []
+    for entry in entries:
+        if isinstance(entry, str):
+            entry = {"path": entry}
+        if not isinstance(entry, dict) or set(entry) - {"path", "name"}:
+            raise ValueError(
+                "Each library.galleries entry needs a path and may name it"
+            )
+        result.append((entry.get("path"), entry.get("name")))
+    return result
+
+
+def resolve_galleries(entries, cwd, storage):
+    """Turn (path, name) pairs into distinct, separate galleries."""
+    galleries = {}
+    for value, name in entries:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("library.path must be a nonempty string")
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise ValueError("Gallery name must be a nonempty string")
+        path = (cwd / Path(value).expanduser()).resolve()
+        if inside(storage, path) or path == storage.parent:
+            raise ValueError("library.path must be outside application storage")
+        # Adding an already configured folder keeps its configured name.
+        galleries.setdefault(path, Gallery(path, name or path.name or str(path)))
+    # A nested gallery would list the same file twice, making it its own duplicate.
+    for outer in galleries:
+        for inner in galleries:
+            if inner != outer and inside(outer, inner):
+                raise ValueError(
+                    f"Galleries must not overlap: {inner} is inside {outer}"
+                )
+    names = [gallery.name for gallery in galleries.values()]
+    return tuple(
+        replace(gallery, name=f"{gallery.name} ({gallery.path.parent})")
+        if names.count(gallery.name) > 1
+        else gallery
+        for gallery in galleries.values()
+    )
 
 
 def choose_library(value: str | None = None) -> Path | None:
@@ -95,7 +162,8 @@ def choose_library(value: str | None = None) -> Path | None:
         raise ValueError(f"Application directory must not be a symlink: {local_dir}")
     if local_dir.is_dir():
         return None
-    if library_setting(load(global_config_directory() / "config.yml")) is not None:
+    entries = library_entries(load(global_config_directory() / "config.yml"))
+    if entries and entries[0][0] is not None:
         return None
     if not sys.stdin.isatty():
         return Path.cwd().resolve()
@@ -202,16 +270,14 @@ def read_config(cwd: Path | None = None, global_directory: Path | None = None):
     port = server["port"]
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError("server.port must be an integer between 1 and 65535")
-    library_path = os.environ.get("LOCALLERY_LIBRARY")
-    if not library_path:
-        library_path = "."
-        for raw in (global_raw, local_raw):
-            if "path" in mapping(raw.get("library"), "library"):
-                library_path = raw["library"]["path"]
-    library = (cwd / Path(text(library_path, "library.path")).expanduser()).resolve()
+    configured = [library_entries(raw) for raw in (local_raw, global_raw)]
+    selected, added = (
+        [(path, None) for path in json.loads(os.environ.get(name) or "[]")]
+        for name in (LIBRARY_VARIABLE, ADDED_LIBRARY_VARIABLE)
+    )
+    entries = selected or configured[0] or configured[1] or [(".", None)]
     storage = (local_dir / "data").resolve()
-    if inside(storage, library) or library == local_dir.resolve():
-        raise ValueError("library.path must be outside application storage")
+    galleries = resolve_galleries(entries + added, cwd, storage)
     model = text(embedding["model"], "embedding.model")
     # Explicit filesystem model paths are relative to the working directory.
     if model.startswith((".", "/", "~")):
@@ -254,7 +320,7 @@ def read_config(cwd: Path | None = None, global_directory: Path | None = None):
     if not isinstance(video["add_timestamps"], bool):
         raise ValueError("video.add_timestamps must be true or false")
     return Config(
-        library,
+        galleries,
         storage,
         host,
         port,
