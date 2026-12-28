@@ -1,5 +1,8 @@
 /test/images
-.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/verify-ui/
 node_modules/
 dist/
 data/
