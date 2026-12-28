@@ -19,13 +19,14 @@ curl -s 127.0.0.1:3100/api/status && { echo "port 3100 in use"; exit 1; }
 printf 'server:\n  port: 3100\nvideo:\n  enabled: true\n' > $S/home/config.yml
 bun run build
 cd $S/cwd
-LOCALLERY_HOME=$S/home HF_HUB_OFFLINE=1 setsid nohup bun $R/scripts/start.ts --library $R/test/images > $S/log 2>&1 < /dev/null &
+LOCALLERY_HOME=$S/home HF_HUB_OFFLINE=1 setsid nohup bun $R/scripts/start.ts --library $R/test/media > $S/log 2>&1 < /dev/null &
 echo $! > $S/pid
 for i in $(seq 90); do curl -s 127.0.0.1:3100/api/status | grep '"busy":false' && break; sleep 1; done
 ```
 
 - Expect `"stage":"ready"` and `"failed":0`; otherwise read `$S/log`. The index is reused on later starts.
-- `test/images` is untracked and holds personal photos: don't publish screenshots of them. If it is missing, pass another small folder. It has no videos; to test those, use a scratch folder with a clip made by `ffmpeg -f lavfi -i testsrc=d=3`.
+- `test/media` holds ten CC0 photos (two cats, two soups, two beaches, a city at night, a train, a bicycle, a sunflower) in three subfolders, plus a cat video. Screenshots of it are safe to share.
+- Never use `test/images` or the user's library: those are personal.
 - After frontend edits: `bun run build`, then `page.reload()`. After backend edits: restart.
 
 ## 2. Drive
@@ -45,6 +46,7 @@ await page.getByLabel('Search media').fill('a bowl of soup');
 await page.getByRole('button', {name: 'Search', exact: true}).click();
 await page.getByText('CLOSEST MATCHES').waitFor();
 await settled();
+// Expect both soups first.
 const top = (await page.locator('.image-caption strong').allTextContents()).slice(0, 3);
 await page.locator('.image-open').first().click();
 await page.getByRole('dialog').waitFor();

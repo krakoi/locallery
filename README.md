@@ -209,6 +209,8 @@ The backend is Python/FastAPI with SQLite and USearch. The frontend is Svelte/Ty
 
 The photo-album and magnifying-glass icon is shared by the sidebar and browser favicon in `src/frontend/assets/locallery.svg`. Icon integration passed `bun run check` and `bun run build`; browser appearance was visually checked in 1200 × 900 search screenshots, including the cat-search preview above.
 
+`test/media` is a small CC0 photo and video library for manual checks; sources are in `test/media/CREDITS.md`.
+
 For a check with the actual model and a small library:
 
 ```sh
