@@ -1,6 +1,6 @@
 # Optional <cwd>/.locallery/config.yml; library paths resolve against the working directory.
 library:
-  path: ./test/images
+  path: ./test/media
 # Shared defaults live in ~/.locallery/config.yml.
 # server:
 #   port: 3000

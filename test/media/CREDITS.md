@@ -14,9 +14,3 @@ Shared library for checking Locallery by hand (see `.agents/skills/verify-ui/SKI
 | `steam-locomotive.avif` | Nils Öberg | [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Steam_locomotive_CFF_763.193_in_Viseu_de_Sus%2C_Romania_2004.jpg) |
 | `bicycle.avif` | Brbbl | [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:G.Ginet_bicycle.jpg) |
 | `sunflower.avif` | Pavel Fedorov | [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Sunflower_%28248058821%29.jpeg) |
-
-Encoded with:
-
-```sh
-avifenc -c aom -s 0 -j 6 -d 10 -y 420 -a end-usage=q -a cq-level=33 -a tune=iq -a enable-dnl-denoising=0 -a denoise-noise-level=5 input.png output.avif
-```
