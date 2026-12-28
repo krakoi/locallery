@@ -128,6 +128,8 @@
 
   async function loadGallery() {
     const version = ++requestVersion;
+    // This supersedes any search still in flight.
+    searching = false;
     loading = true;
     error = '';
 
@@ -311,7 +313,23 @@
 
   function focusViewer(node: HTMLDialogElement) {
     node.showModal();
-    return () => node.close();
+    // Modal dialogs cover the page, so backdrop clicks target the dialog itself.
+    const closeOutside = (event: MouseEvent) => {
+      const box = node.getBoundingClientRect();
+      const inside =
+        event.clientX >= box.left &&
+        event.clientX <= box.right &&
+        event.clientY >= box.top &&
+        event.clientY <= box.bottom;
+      if (event.target === node && !inside) {
+        viewer = null;
+      }
+    };
+    node.addEventListener('click', closeOutside);
+    return () => {
+      node.removeEventListener('click', closeOutside);
+      node.close();
+    };
   }
 
   function key(event: KeyboardEvent) {
@@ -823,15 +841,7 @@
 </div>
 
 {#if viewer}
-  <div
-    class="viewer-backdrop"
-    role="presentation"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) {
-        viewer = null;
-      }
-    }}
-  >
+  <div class="viewer-backdrop">
     <dialog
       class="viewer"
       aria-label={viewer.name}

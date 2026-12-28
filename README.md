@@ -73,7 +73,7 @@ To choose a folder directly:
 bun run start --library /path/to/photos
 ```
 
-> Locallery is intended for one person on localhost. It has no built-in authentication.
+> Locallery is intended for one person on localhost. It has no built-in authentication. Requests from other websites are rejected; open it by IP address, `localhost`, or the exact name set as `server.host`.
 
 <details>
 <summary><strong>CPU and GPU installation options</strong></summary>
@@ -87,7 +87,7 @@ CUDA installs use the CUDA 12.8 PyTorch wheels and need a working NVIDIA driver.
 <details>
 <summary><strong>How your library folder is remembered</strong></summary>
 
-Choosing another folder saves its absolute path in `.locallery/config.yaml`; accepting the current directory does not create a config file. If the working directory already contains `.locallery`, the prompt is skipped: the app uses its configured library, or the current directory. Without an interactive terminal, it defaults to the current directory.
+Choosing another folder saves its absolute path in `.locallery/config.yaml`; accepting the current directory does not create a config file. If the working directory already contains `.locallery`, or `library.path` is set in the global config, the prompt is skipped: the app uses the local setting, then the global one, then the current directory. Without an interactive terminal, it defaults to the current directory.
 
 </details>
 
@@ -177,7 +177,7 @@ Image preparation overlaps batched inference. Failed batches are split to isolat
 <details>
 <summary><strong>How indexing and storage work</strong></summary>
 
-SQLite stores metadata and embeddings. cjpegli creates oriented JPEG previews capped at 1,280 pixels without upscaling; the same previews are used for inference. Symlinks and `.locallery` directories are skipped.
+SQLite stores metadata and embeddings. cjpegli creates oriented JPEG previews capped at 1,280 pixels without upscaling; the same previews are used for inference. Symlinks and `.locallery` directories are skipped. Files and folders whose names are not valid UTF-8 are listed as scan errors and left out until renamed. Unreadable color profiles are ignored, and 16-bit grayscale is scaled to 8 bits.
 
 Scans detect changes by path, size, and modification time, then hash new or changed files to reuse duplicate content. Completed results persist as scanning proceeds. Removed files are reconciled after a complete traversal; interrupted scans retry remaining work on the next launch. There is no file watcher or periodic scan. Unused preview files are retained; automatic cache cleanup is not implemented.
 
@@ -188,7 +188,7 @@ Scans detect changes by path, size, and modification time, then hash new or chan
 
 Each video gets one embedding from sampled visual frames; audio is not indexed. The default samples at 1 FPS, keeping at most 32 frames spread across the clip. `overflow_strategy: truncate` keeps the opening frames instead. Timestamps are passed to the official processor.
 
-`video.fps` accepts values greater than 0 and up to 60; `max_frames` accepts 1–48. A short event may fall between samples, and search returns whole videos, not matching timestamps. Frame timing is approximate for variable-frame-rate files.
+`video.fps` accepts values greater than 0 and up to 60; `max_frames` accepts 1–48. A short event may fall between samples, and search returns whole videos, not matching timestamps. Frame timing is approximate for variable-frame-rate files; samples past the last frame repeat it.
 
 Video indexing can be slow. With `video.enabled: false`, existing indexed videos remain available, but new or changed videos wait until scanning is enabled again.
 
@@ -200,7 +200,7 @@ Video indexing can be slow. With `video.enabled: false`, existing indexed videos
 bun run dev       # Backend reload and Vite frontend
 bun run lint      # ESLint and Ruff
 bun run check     # Svelte and TypeScript
-bun run test      # Backend tests and search-history unit test
+bun run test      # Backend, search-history, and UI component tests
 bun run build
 bun run format    # Prettier and Ruff
 ```
@@ -237,6 +237,8 @@ For CUDA:
 
 <details>
 <summary><strong>Verification and known limitations</strong></summary>
+
+Regression tests cover non-UTF-8 names, unusual color profiles, 16-bit grayscale, videos with longer audio or non-square pixels, request origins, preview revalidation, Ctrl+C through the Bun launcher, and abandoning a search. They use fake embedders. The current preprocessing version was also checked on CPU with the actual model: four photos and one short video were indexed, searched, and reused on rescan. Embeddings of six photos and three text queries matched those from before the dependency upgrade (cosine similarity above 0.999999), with both PyTorch 2.11 and 2.16.
 
 CPU float32 has been checked with real photos and short videos; cached model loading was verified without network access. Batched photo embeddings matched individual results above 0.9999 cosine similarity. GPU/MPS inference and bfloat16 equivalence have not been verified. Installer checks cover CPU/CUDA selection, interactive prompts, missing dependencies, and launches from another directory using fake dependency commands; CUDA installation was not exercised on this host. The CPU indexing benchmark used nine photos under concurrent load, so it does not establish a general speedup. Search uses approximate ranking above 10,000 eligible files; retrieval quality on very large real libraries remains unverified.
 

@@ -1,6 +1,7 @@
 """FastAPI endpoints preserving the shared TypeScript wire contracts."""
 
 import asyncio
+import ipaddress
 import json
 import os
 import signal
@@ -9,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Timer
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -21,12 +23,59 @@ from .service import Service
 
 DIST = Path(__file__).resolve().parents[2] / "dist"
 SHUTDOWN_TIMEOUT = 5
+# A terminal and the Bun launcher can both deliver the same Ctrl+C.
+DUPLICATE_SIGNAL_WINDOW = 0.1
+
+
+def host_allowed(host, configured):
+    """DNS rebinding needs a domain name, so IP literals are safe to accept."""
+    try:
+        name = (urlsplit(f"//{host}").hostname or "").rstrip(".")
+        if name in ("localhost", configured.lower()):
+            return True
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return False
+
+
+def origin_allowed(origin, host):
+    """Accept same-origin requests and local pages such as the Vite dev server."""
+    if origin is None:
+        return True
+    try:
+        url = urlsplit(origin)
+        name = url.hostname or ""
+        if url.netloc.lower() == host.lower() or name == "localhost":
+            return True
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def not_modified(request, response):
+    """Starlette sets validators on files but does not evaluate them."""
+    tags = request.headers.get("if-none-match")
+    if tags is None:
+        return False
+    values = {tag.strip().removeprefix("W/") for tag in tags.split(",")}
+    return "*" in values or response.headers["etag"] in values
 
 
 class GalleryServer(uvicorn.Server):
     """Notify the app before Uvicorn waits for long-lived HTTP streams."""
 
+    interrupted_at = None
+
     def handle_exit(self, sig, frame):
+        now = time.monotonic()
+        if sig == signal.SIGINT:
+            if (
+                self.interrupted_at is not None
+                and now - self.interrupted_at < DUPLICATE_SIGNAL_WINDOW
+            ):
+                return
+            self.interrupted_at = now
         if self.should_exit and sig == signal.SIGINT:
             # Replaying repeated SIGINT through asyncio cancels lifespan cleanup
             # and leaves Python joining a blocked inference thread at exit.
@@ -151,7 +200,12 @@ def create_app(config=None, embedder_factory=None):
     app.state.begin_shutdown = begin_shutdown
 
     @app.middleware("http")
-    async def indexing_gate(request, next_handler):
+    async def request_gate(request, next_handler):
+        host = request.headers.get("host", "")
+        if not host_allowed(host, config.host) or not origin_allowed(
+            request.headers.get("origin"), host
+        ):
+            return JSONResponse({"error": "Request not allowed"}, status_code=403)
         if service.stopping.is_set():
             return JSONResponse({"error": "Server is shutting down"}, status_code=503)
         if (
@@ -277,15 +331,25 @@ def create_app(config=None, embedder_factory=None):
         return await call(service.get_image, image_id)
 
     @app.get("/api/images/{image_id}/{kind}")
-    async def image_file(image_id: str, kind: str):
+    async def image_file(request: Request, image_id: str, kind: str):
         if kind not in ("preview", "original"):
             return JSONResponse({"error": "Not found"}, status_code=404)
         file = await call(service.image_file, image_id, kind)
-        return FileResponse(
+        response = FileResponse(
             file,
+            stat_result=file.stat(),
             media_type="image/jpeg" if kind == "preview" else None,
             headers={"cache-control": "no-cache", "x-content-type-options": "nosniff"},
         )
+        if not_modified(request, response):
+            return Response(
+                status_code=304,
+                headers={
+                    name: response.headers[name]
+                    for name in ("cache-control", "etag", "last-modified")
+                },
+            )
+        return response
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD"])
     async def frontend(path: str):

@@ -1,5 +1,6 @@
 """All SQLite, ranking, and inference work belongs to one worker thread."""
 
+import traceback
 from threading import Event
 
 from .cancellation import ScanCancelled
@@ -76,6 +77,7 @@ class Service:
         except Exception as exception:
             if self.stopping.is_set():
                 return
+            traceback.print_exc()
             self.publish(busy=False, stage="error", message=str(exception))
 
     def close(self):

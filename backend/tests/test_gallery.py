@@ -234,7 +234,7 @@ def test_http_blocking_contract_rescan_errors_and_pagination(tmp_path):
             time.sleep(0.15)
 
     app = create_app(config, SlowEmbedder)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost") as client:
         assert client.get("/api/status").json()["busy"]
         assert client.get("/api/images").status_code == 503
         assert client.post("/api/rescan").status_code == 409

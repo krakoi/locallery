@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import shutil
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -26,7 +27,7 @@ SUPPORTED_VIDEOS = {
     ".m2ts",
     ".3gp",
 }
-VIDEO_PREPROCESS = "ffmpeg-seek-official-sampling-jpegli1280-v1"
+VIDEO_PREPROCESS = "ffmpeg-seek-official-sampling-jpegli1280-v2"
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,18 @@ def video_fingerprint(image_fingerprint, settings):
     ).hexdigest()
 
 
+def tagged_duration(stream):
+    """Matroska/WebM keep per-stream durations in tags such as 00:00:04.000."""
+    for name, value in stream.get("tags", {}).items():
+        if name.upper().split("-")[0] == "DURATION":
+            try:
+                hours, minutes, seconds = value.split(":")
+                return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+            except ValueError:
+                continue
+    return None
+
+
 def probe_video(source, check_running=lambda: None):
     result = run_command(
         [
@@ -58,7 +71,7 @@ def probe_video(source, check_running=lambda: None):
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:format=duration",
+            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:stream_tags:format=duration",
             "-of",
             "json",
             str(source),
@@ -80,7 +93,12 @@ def probe_video(source, check_running=lambda: None):
     except (ValueError, ZeroDivisionError):
         fps = float(Fraction(stream.get("r_frame_rate", "0/1")))
     duration = 0.0
-    for value in (stream.get("duration"), data.get("format", {}).get("duration")):
+    # The container duration may include audio that outlasts the video.
+    for value in (
+        stream.get("duration"),
+        tagged_duration(stream),
+        data.get("format", {}).get("duration"),
+    ):
         try:
             parsed = float(value)
         except (TypeError, ValueError):
@@ -158,7 +176,7 @@ def prepare_video(
                 "-frames:v",
                 "1",
                 "-vf",
-                "scale=w='min(1280,iw*sar)':h='min(1280,ih)':force_original_aspect_ratio=decrease,setsar=1",
+                "scale=w='max(1,trunc(iw*sar))':h=ih,setsar=1,scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease",
                 "-f",
                 "image2pipe",
                 "-c:v",
@@ -168,6 +186,13 @@ def prepare_video(
             timeout=120,
             check_running=check_running,
         )
+        target = directory / f"{number:03}.jpg"
+        if frames and not (result.returncode or result.stdout or result.stderr):
+            # Seeking past the last frame decodes nothing. That frame is still on
+            # screen, as in variable-rate clips or durations covering longer audio.
+            shutil.copyfile(directory / frames[-1], target)
+            frames.append(target.name)
+            continue
         if result.returncode or not result.stdout:
             raise ValueError(
                 f"Could not extract video frame at {timestamp:.3f}s: {result.stderr.decode(errors='replace').strip()}"
@@ -178,7 +203,6 @@ def prepare_video(
             cache, width, height = make_preview(
                 temporary, f"{asset_id}-{number:03}", storage, check_running
             )
-            target = directory / f"{number:03}.jpg"
             Path(cache).replace(target)
             frames.append(target.name)
         finally:
