@@ -1,4 +1,3 @@
-/test/images
 .agents/*
 !.agents/skills/
 .agents/skills/*
