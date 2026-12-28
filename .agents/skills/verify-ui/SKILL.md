@@ -40,6 +40,8 @@ page.on('console', m => m.type() === 'error' && errors.push(m.text()));
 const settled = () => page.locator('.empty.loading').waitFor({state: 'detached'});
 await page.setViewportSize({width: 1280, height: 900});
 await page.goto('http://127.0.0.1:3100');
+await page.evaluate(() => localStorage.clear());
+await page.reload();
 await page.locator('.image-card').first().waitFor();
 await page.getByLabel('Search media').fill('a bowl of soup');
 await page.getByRole('button', {name: 'Search', exact: true}).click();
@@ -60,6 +62,7 @@ E
 ```
 
 - Read `ok` in the JSON: a failed snippet still exits 0.
+- The browser profile keeps the strictness slider and search history between runs, so start clean as above. A slider left on a strict level makes later searches look empty.
 - Listeners last for one call, so register them in every call. `page.on('response')` is not allowed; use the `failed` query, after the short wait.
 - Use real clicks and keys, not `evaluate(() => el.click())`, which also works on covered elements.
 - Return short values. Use `snapshot({interactive: true})` only when you don't know the structure.
