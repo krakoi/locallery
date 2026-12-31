@@ -1,5 +1,15 @@
+export interface Gallery {
+  id: string;
+  name: string;
+  path: string;
+  /** 'missing' cannot be read; 'empty' suddenly holds no media. */
+  status: 'ready' | 'missing' | 'empty';
+  count: number;
+}
+
 export interface ImageItem {
   id: string;
+  galleryId: string;
   name: string;
   path: string;
   folderId: string;
@@ -26,6 +36,7 @@ export interface Page<T> {
 }
 
 export interface SearchRequest {
+  galleryId: string;
   folderId?: string;
   query?: string;
   referenceImageId?: string;
@@ -34,6 +45,69 @@ export interface SearchRequest {
 export interface SearchResult {
   items: ImageItem[];
   total: number;
+}
+
+export type MatchKind = 'file' | 'pixels' | 'similar';
+
+/** An image and the content it had when the folders were compared. */
+export interface ImageReference {
+  id: string;
+  hash: string;
+}
+
+export interface DuplicateItem extends ImageItem {
+  hash: string;
+  size: number;
+  originalWidth: number | null;
+  originalHeight: number | null;
+  /** The strongest match on the other side. */
+  match: MatchKind;
+  /** Images on the other side with an identical file or identical pixels. */
+  copies: string[];
+}
+
+export interface DuplicateGroup {
+  id: string;
+  left: DuplicateItem[];
+  right: DuplicateItem[];
+}
+
+/** Naming the same folder twice finds repeats within it, listed on the left. */
+export interface DuplicateRequest {
+  leftFolderId: string;
+  rightFolderId: string;
+  threshold: number;
+}
+
+export interface DuplicateResult {
+  groups: DuplicateGroup[];
+  leftCount: number;
+  rightCount: number;
+}
+
+export interface TrashItem extends ImageReference {
+  /** At least one of these must still exist; empty means none has to. */
+  keep: ImageReference[];
+}
+
+export interface TrashResult {
+  trashed: string[];
+  failed: { id: string; path: string; message: string }[];
+}
+
+export interface IndexSummary {
+  /** Indexed galleries that are not open in this run. */
+  galleries: {
+    id: string;
+    name: string;
+    path: string;
+    count: number;
+    /** Freed by forgetting this gallery alone. */
+    bytes: number;
+  }[];
+  /** Freed only once every one of these galleries is forgotten. */
+  shared: { galleryIds: string[]; bytes: number }[];
+  unusedBytes: number;
 }
 
 export interface Group {

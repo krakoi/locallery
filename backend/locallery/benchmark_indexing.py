@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .config import SOURCE_ROOT, Config
+from .config import SOURCE_ROOT, Config, Gallery
 from .db import open_database
 from .embedding import Embedder
 from .images import SUPPORTED, make_preview
@@ -73,7 +73,7 @@ def trial(args):
     if storage.is_relative_to(source):
         raise ValueError("Benchmark storage must be outside the source folder")
     config = Config(
-        source,
+        (Gallery(source, source.name),),
         storage,
         model=args.model,
         revision=args.revision,
@@ -103,7 +103,7 @@ def trial(args):
             print(f"Benchmark item failed: {path}: {error}", flush=True)
 
     try:
-        pipeline = ImagePipeline(config, db, embedder, report)
+        pipeline = ImagePipeline(config, config.galleries[0], db, embedder, report)
         started = time.monotonic()
         pipeline.run(paths)
         if embedder.device.startswith("cuda"):

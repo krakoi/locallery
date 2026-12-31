@@ -6,10 +6,10 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from locallery.config import Config, read_config
-from locallery.db import open_database
+from locallery.config import Config, Gallery, read_config
+from locallery.db import image_id, open_database
 from locallery.embedding import normalize
-from locallery.indexer import opaque, scan
+from locallery.indexer import scan
 from locallery.server import create_app
 from locallery.service import Service
 from locallery.vectors import Vectors
@@ -75,7 +75,7 @@ def video_library(tmp_path):
         ],
         check=True,
     )
-    config = Config(source, tmp_path / "data")
+    config = Config((Gallery(source, "Library"),), tmp_path / "data")
     db = open_database(config)
     yield config, db, file
     db.close()
@@ -116,20 +116,20 @@ def test_cached_frames_duration_poster_and_read_only_source(video_library):
 
 def test_video_incremental_cache_reuse_and_video_only_invalidation(video_library):
     config, db, source = video_library
-    Image.new("RGB", (20, 10), "blue").save(config.library / "photo.png")
+    Image.new("RGB", (20, 10), "blue").save(config.galleries[0].path / "photo.png")
     embedder = VideoEmbedder()
     progress = []
-    scan(config, db, embedder, progress.append)
+    scan(config, config.galleries[0], db, embedder, progress.append)
     assert progress[-1]["indexed"] == 2 and progress[-1]["failed"] == 0
     assert len(embedder.calls) == 2
-    scan(config, db, embedder, progress.append)
+    scan(config, config.galleries[0], db, embedder, progress.append)
     assert progress[-1]["indexed"] == 0 and len(embedder.calls) == 2
-    duplicate = config.library / "copy.mp4"
+    duplicate = config.galleries[0].path / "copy.mp4"
     duplicate.write_bytes(source.read_bytes())
-    scan(config, db, embedder, progress.append)
+    scan(config, config.galleries[0], db, embedder, progress.append)
     assert len(embedder.calls) == 2
     changed = replace(config, video=VideoSettings(max_frames=1))
-    scan(changed, db, embedder, progress.append)
+    scan(changed, changed.galleries[0], db, embedder, progress.append)
     assert progress[-1]["indexed"] == 1
     assert len(embedder.calls) == 3 and embedder.calls[-1][2]
     # Missing sampled data rebuilds once for both content-identical videos.
@@ -141,27 +141,38 @@ def test_video_incremental_cache_reuse_and_video_only_invalidation(video_library
 
     data = json.loads(Path(manifest).read_text())
     (Path(manifest).parent / data["frames"][0]).unlink()
-    scan(changed, db, embedder, progress.append)
+    scan(changed, changed.galleries[0], db, embedder, progress.append)
     assert progress[-1]["indexed"] == 1 and len(embedder.calls) == 4
     duplicate.unlink()
     source.unlink()
-    scan(changed, db, embedder, progress.append)
+    scan(changed, changed.galleries[0], db, embedder, progress.append)
     assert db.execute("SELECT count(*) FROM images").fetchone()[0] == 1
 
 
 def test_video_refinement_uses_full_video_not_poster(video_library):
     config, db, source = video_library
     embedder = VideoEmbedder()
-    scan(config, db, embedder, lambda progress: None)
+    scan(config, config.galleries[0], db, embedder, lambda progress: None)
     service = Service(config, lambda progress: None)
     service.db, service.embedder, service.vectors = db, embedder, Vectors(db)
-    service.vectors.rebuild()
+    service.vectors.rebuild(config.galleries[0].id)
     service.progress["stage"] = "ready"
-    reference = opaque("image:clip.mp4")
+    reference = image_id(config.galleries[0].id, "clip.mp4")
     assert service.get_image(reference)["mediaType"] == "video"
     assert service.get_image(reference)["duration"] == 2
-    assert service.search({"referenceImageId": reference})["total"] == 0
-    service.search({"referenceImageId": reference, "query": "outside"})
+    assert (
+        service.search(
+            {"galleryId": config.galleries[0].id, "referenceImageId": reference}
+        )["total"]
+        == 0
+    )
+    service.search(
+        {
+            "galleryId": config.galleries[0].id,
+            "referenceImageId": reference,
+            "query": "outside",
+        }
+    )
     assert embedder.calls[-1][0] == "outside"
     assert embedder.calls[-1][1] is None and embedder.calls[-1][2].endswith(
         "frames.json"
@@ -170,14 +181,14 @@ def test_video_refinement_uses_full_video_not_poster(video_library):
 
 def test_corrupt_video_is_reported_and_retried(video_library):
     config, db, source = video_library
-    invalid = config.library / "broken.mov"
+    invalid = config.galleries[0].path / "broken.mov"
     invalid.write_bytes(b"broken")
     embedder = VideoEmbedder()
     progress = []
-    scan(config, db, embedder, progress.append)
+    scan(config, config.galleries[0], db, embedder, progress.append)
     assert progress[-1]["failed"] == 1
     invalid.write_bytes(source.read_bytes())
-    scan(config, db, embedder, progress.append)
+    scan(config, config.galleries[0], db, embedder, progress.append)
     assert progress[-1]["failed"] == 0
     assert len(embedder.calls) == 1
 
@@ -211,7 +222,9 @@ def test_video_original_supports_byte_range_requests(video_library):
         while client.get("/api/status").json()["busy"] and time.monotonic() < deadline:
             time.sleep(0.02)
         assert client.get("/api/status").json()["stage"] == "ready"
-        image = client.get("/api/images").json()["items"][0]
+        image = client.get(f"/api/images?galleryId={config.galleries[0].id}").json()[
+            "items"
+        ][0]
         response = client.get(
             f"/api/images/{image['id']}/original", headers={"Range": "bytes=0-99"}
         )
@@ -281,9 +294,9 @@ def test_disabled_video_scanning(video_library, monkeypatch, previously_indexed)
     embedder = VideoEmbedder()
     progress = []
     if previously_indexed:
-        scan(config, db, embedder, progress.append)
+        scan(config, config.galleries[0], db, embedder, progress.append)
     calls_before = len(embedder.calls)
-    Image.new("RGB", (20, 10), "blue").save(config.library / "photo.png")
+    Image.new("RGB", (20, 10), "blue").save(config.galleries[0].path / "photo.png")
     disabled = replace(config, video=replace(config.video, enabled=False))
     assert video_fingerprint(embedder.fingerprint, disabled.video) == video_fingerprint(
         embedder.fingerprint, config.video
@@ -294,7 +307,7 @@ def test_disabled_video_scanning(video_library, monkeypatch, previously_indexed)
 
     with monkeypatch.context() as patch:
         patch.setattr("locallery.indexer.prepare_video", unexpected_video)
-        scan(disabled, db, embedder, progress.append)
+        scan(disabled, disabled.galleries[0], db, embedder, progress.append)
     assert progress[-1]["total"] == 1
     assert progress[-1]["indexed"] == 1
     assert progress[-1]["failed"] == 0
@@ -304,10 +317,10 @@ def test_disabled_video_scanning(video_library, monkeypatch, previously_indexed)
     assert db.execute("SELECT count(*) FROM images").fetchone()[0] == (
         2 if previously_indexed else 1
     )
-    scan(config, db, embedder, progress.append)
+    scan(config, config.galleries[0], db, embedder, progress.append)
     assert progress[-1]["indexed"] == (0 if previously_indexed else 1)
     source.unlink()
-    scan(disabled, db, embedder, progress.append)
+    scan(disabled, disabled.galleries[0], db, embedder, progress.append)
     assert db.execute("SELECT count(*) FROM images").fetchone()[0] == 1
 
 

@@ -5,17 +5,13 @@ import os
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
 
 import numpy as np
 
 from .cancellation import ScanCancelled
+from .db import save_image
 from .embedding import normalize
 from .images import make_preview
-
-
-def opaque(value):
-    return hashlib.sha256(value.encode()).hexdigest()[:24]
 
 
 def batch_size_for(config, embedder):
@@ -62,11 +58,6 @@ class File:
     mtime: str = ""
     digest: str | None = None
 
-    @property
-    def folder_id(self):
-        parent = str(PurePosixPath(self.path).parent)
-        return "root" if parent == "." else opaque("folder:" + parent)
-
 
 @dataclass
 class Asset:
@@ -76,7 +67,10 @@ class Asset:
 
 
 class ImagePipeline:
-    def __init__(self, config, db, embedder, report, check_running=lambda: None):
+    def __init__(
+        self, config, gallery, db, embedder, report, check_running=lambda: None
+    ):
+        self.gallery = gallery
         self.config, self.db, self.embedder = config, db, embedder
         self.report, self.check_running = report, check_running
         self.batch_size = batch_size_for(config, embedder)
@@ -101,38 +95,16 @@ class ImagePipeline:
 
     def finish(self, file, kind, asset_id=None, error=None, pending=True):
         self.check_running()
-        if error is None:
-            self.db.execute(
-                """INSERT INTO images(id,path,folder_id,size,mtime,hash,status,error,asset_id)
-                VALUES (?,?,?,?,?,?,'ready',NULL,?) ON CONFLICT(path) DO UPDATE SET
-                folder_id=excluded.folder_id,size=excluded.size,mtime=excluded.mtime,
-                hash=excluded.hash,status='ready',error=NULL,asset_id=excluded.asset_id""",
-                (
-                    opaque("image:" + file.path),
-                    file.path,
-                    file.folder_id,
-                    file.size,
-                    file.mtime,
-                    file.digest,
-                    asset_id,
-                ),
-            )
-        else:
-            self.db.execute(
-                """INSERT INTO images(id,path,folder_id,size,mtime,hash,status,error,asset_id)
-                VALUES (?,?,?,?,?,?,'error',?,NULL) ON CONFLICT(path) DO UPDATE SET
-                folder_id=excluded.folder_id,size=excluded.size,mtime=excluded.mtime,
-                hash=excluded.hash,status='error',error=excluded.error,asset_id=NULL""",
-                (
-                    opaque("image:" + file.path),
-                    file.path,
-                    file.folder_id,
-                    file.size,
-                    file.mtime,
-                    file.digest,
-                    str(error),
-                ),
-            )
+        save_image(
+            self.db,
+            self.gallery,
+            file.path,
+            file.size,
+            file.mtime,
+            file.digest,
+            asset_id,
+            error,
+        )
         if pending:
             self.pending_files -= 1
         self.report(kind, file.path, error)
@@ -142,14 +114,14 @@ class ImagePipeline:
         file = File(path)
         pending = False
         try:
-            source = self.config.library / path
+            source = self.gallery.path / path
             stat = source.lstat()
             if source.is_symlink():
                 raise ValueError("Source changed to a symlink; rescan")
             file.size, file.mtime = stat.st_size, str(stat.st_mtime_ns)
             old = self.db.execute(
-                "SELECT i.*,a.fingerprint,a.cache FROM images i LEFT JOIN assets a ON a.id=i.asset_id WHERE i.path=?",
-                (path,),
+                "SELECT i.*,a.fingerprint,a.cache FROM images i LEFT JOIN assets a ON a.id=i.asset_id WHERE i.gallery_id=? AND i.path=?",
+                (self.gallery.id, path),
             ).fetchone()
             if (
                 old
@@ -217,7 +189,7 @@ class ImagePipeline:
                 "preview",
                 asset,
                 make_preview,
-                self.config.library / item.path,
+                self.gallery.path / item.path,
                 asset_id,
                 self.config.storage,
                 self.check_running,

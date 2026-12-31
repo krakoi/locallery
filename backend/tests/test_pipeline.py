@@ -6,7 +6,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from locallery.cancellation import ScanCancelled
-from locallery.config import Config, read_config
+from locallery.config import Config, Gallery, read_config
 from locallery.db import open_database, vector_from
 from locallery.embedding import Embedder, normalize
 from locallery.images import make_preview
@@ -42,7 +42,7 @@ class BatchEmbedder:
 def setup(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
-    config = Config(source, tmp_path / "data", batch_size=3)
+    config = Config((Gallery(source, "Library"),), tmp_path / "data", batch_size=3)
     db = open_database(config)
     yield config, db, BatchEmbedder()
     db.close()
@@ -53,7 +53,7 @@ def files(config, count):
     for number in range(count):
         path = f"{number}.png"
         Image.new("RGB", (20 + number, 10 + number), (20 + number * 12, 80, 180)).save(
-            config.library / path
+            config.galleries[0].path / path
         )
         paths.append(path)
     return paths
@@ -63,7 +63,12 @@ def pipeline(setup, config=None, check=lambda: None):
     base, db, embedder = setup
     results = []
     runner = ImagePipeline(
-        config or base, db, embedder, lambda *args: results.append(args), check
+        config or base,
+        base.galleries[0],
+        db,
+        embedder,
+        lambda *args: results.append(args),
+        check,
     )
     return runner, results
 
@@ -99,11 +104,13 @@ def test_duplicate_assets_share_preview_across_windows(setup, monkeypatch):
 
     config, db, embedder = setup
     paths = files(config, 8)
-    (config.library / "duplicate.png").write_bytes(
-        (config.library / paths[0]).read_bytes()
+    (config.galleries[0].path / "duplicate.png").write_bytes(
+        (config.galleries[0].path / paths[0]).read_bytes()
     )
     paths.insert(1, "duplicate.png")
-    (config.library / "late.png").write_bytes((config.library / paths[0]).read_bytes())
+    (config.galleries[0].path / "late.png").write_bytes(
+        (config.galleries[0].path / paths[0]).read_bytes()
+    )
     paths.append("late.png")
     previews = []
 
@@ -257,14 +264,18 @@ def test_cancelled_inference_is_not_retried_or_recorded_as_failure(setup, monkey
 def test_corrupt_preview_shared_failure_and_retry(setup):
     config, db, embedder = setup
     paths = files(config, 1)
-    (config.library / "bad.png").write_bytes(b"bad image")
-    (config.library / "copy.png").write_bytes(b"bad image")
+    (config.galleries[0].path / "bad.png").write_bytes(b"bad image")
+    (config.galleries[0].path / "copy.png").write_bytes(b"bad image")
     runner, results = pipeline(setup)
     runner.run(paths + ["bad.png", "copy.png"])
     assert sum(kind == "failed" for kind, _, _ in results) == 2
     assert sum(map(len, embedder.batches)) == 1
-    (config.library / "bad.png").write_bytes((config.library / paths[0]).read_bytes())
-    (config.library / "copy.png").write_bytes((config.library / paths[0]).read_bytes())
+    (config.galleries[0].path / "bad.png").write_bytes(
+        (config.galleries[0].path / paths[0]).read_bytes()
+    )
+    (config.galleries[0].path / "copy.png").write_bytes(
+        (config.galleries[0].path / paths[0]).read_bytes()
+    )
     runner, _ = pipeline(setup)
     runner.run(["bad.png", "copy.png"])
     assert (
@@ -276,7 +287,7 @@ def test_corrupt_preview_shared_failure_and_retry(setup):
 
 def test_failed_encoding_preserves_cache_and_cleans_temporary_files(setup, monkeypatch):
     config, _, _ = setup
-    source = config.library / files(config, 1)[0]
+    source = config.galleries[0].path / files(config, 1)[0]
     cache = config.storage / "previews" / "asset.jpg"
     cache.parent.mkdir(parents=True)
     cache.write_bytes(b"previous cache")
@@ -337,7 +348,7 @@ def test_batched_processor_padding_float32_pooling_and_order():
 def test_device_aware_batch_default(tmp_path, device, expected):
     embedder = BatchEmbedder()
     embedder.device = device
-    config = Config(tmp_path, tmp_path / "data")
+    config = Config((Gallery(tmp_path, "Library"),), tmp_path / "data")
     assert batch_size_for(config, embedder) == expected
     assert batch_size_for(replace(config, batch_size=8), embedder) == 8
 
@@ -387,9 +398,9 @@ def test_interrupted_scan_preserves_records_and_reconciles_on_restart(setup):
     old = files(config, 1)[0]
     runner, _ = pipeline(setup)
     runner.run([old])
-    (config.library / old).unlink()
+    (config.galleries[0].path / old).unlink()
     new_paths = files(config, 6)[1:]
-    (config.library / "0.png").unlink()
+    (config.galleries[0].path / "0.png").unlink()
     stopped = threading.Event()
 
     def check():
@@ -401,7 +412,7 @@ def test_interrupted_scan_preserves_records_and_reconciles_on_restart(setup):
             stopped.set()
 
     with pytest.raises(ScanCancelled):
-        scan(config, db, embedder, report, check)
+        scan(config, config.galleries[0], db, embedder, report, check)
     assert (
         db.execute("SELECT count(*) FROM images WHERE path=?", (old,)).fetchone()[0]
         == 1
@@ -410,7 +421,7 @@ def test_interrupted_scan_preserves_records_and_reconciles_on_restart(setup):
         db.execute("SELECT count(*) FROM images WHERE status='ready'").fetchone()[0]
         >= 2
     )
-    assert scan(config, db, embedder, lambda progress: None)
+    assert scan(config, config.galleries[0], db, embedder, lambda progress: None)
     assert db.execute("SELECT count(*) FROM images").fetchone()[0] == len(new_paths)
     assert (
         db.execute("SELECT count(*) FROM images WHERE path=?", (old,)).fetchone()[0]
