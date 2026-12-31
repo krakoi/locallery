@@ -1,6 +1,8 @@
 import type {
   DuplicateGroup,
   DuplicateItem,
+  Gallery,
+  ImageItem,
   MatchKind,
   TrashItem,
 } from '../shared/types';
@@ -164,4 +166,91 @@ export function withoutImages(
     .filter((group) =>
       within ? group.left.length > 1 : group.left.length && group.right.length,
     );
+}
+
+/** Which parts of each list are the same in every list. */
+function sharedParts(lists: string[][]) {
+  const [first] = lists;
+  if (lists.every((list) => list.length === first.length)) {
+    const same = first.map((part, i) => lists.every((l) => l[i] === part));
+    return lists.map(() => same);
+  }
+  // Lists of different lengths only line up from their two ends.
+  const shortest = Math.min(...lists.map((list) => list.length));
+  let start = 0,
+    end = 0;
+  while (start < shortest && lists.every((l) => l[start] === first[start])) {
+    start++;
+  }
+  while (
+    end < shortest - start &&
+    lists.every((l) => l.at(-1 - end) === first.at(-1 - end))
+  ) {
+    end++;
+  }
+  return lists.map((list) =>
+    list.map((_, i) => i < start || i >= list.length - end),
+  );
+}
+
+export interface PathPart {
+  text: string;
+  same: boolean;
+}
+
+/**
+ * Split each path into what all of them share and what sets them apart. Folders
+ * line up first, then the words inside the folder and file names that differ.
+ */
+export function comparePaths(paths: string[]): PathPart[][] {
+  if (!paths.length) {
+    return [];
+  }
+  const segments = paths.map((path) => path.split('/'));
+  const shared = sharedParts(segments);
+  const aligned = segments.every((list) => list.length === segments[0].length);
+  const words = segments[0].map((_, i) => {
+    if (!aligned || shared[0][i]) {
+      return null;
+    }
+    const names = segments.map(
+      (list) => list[i].match(/[\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+/gu) ?? [],
+    );
+    return { names, same: sharedParts(names) };
+  });
+  return segments.map((list, row) => {
+    const parts: PathPart[] = [];
+    const add = (text: string, same: boolean) => {
+      const last = parts.at(-1);
+      if (last?.same === same) {
+        last.text += text;
+      } else {
+        parts.push({ text, same });
+      }
+    };
+    list.forEach((segment, i) => {
+      if (i) {
+        add('/', true);
+      }
+      const split = aligned ? words[i] : null;
+      if (split) {
+        split.names[row].forEach((word, j) => add(word, split.same[row][j]));
+      } else {
+        add(segment, shared[row][i]);
+      }
+    });
+    return parts;
+  });
+}
+
+/** The absolute path of the folder that holds an image. */
+export function folderPath(item: ImageItem, galleries: Gallery[]) {
+  const root = galleries.find((g) => g.id === item.galleryId)?.path ?? '';
+  const separator = root.includes('\\') && !root.includes('/') ? '\\' : '/';
+  const folders = item.path.split('/').slice(0, -1);
+  if (!folders.length) {
+    return root;
+  }
+  const base = root.endsWith(separator) ? root : root + separator;
+  return base + folders.join(separator);
 }

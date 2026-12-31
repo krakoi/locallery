@@ -196,6 +196,8 @@ Open **Duplicates** and choose where to look. **One folder** finds images repeat
 | **Identical pixels** | The full-resolution pictures are the same as drawn. Metadata such as date or GPS may differ. |
 | **Very similar**     | The search embeddings are close. It may be an edited copy, or just the next shot of a burst. |
 
+Within a group, the parts of the paths that all images share are faded, so the differences stand out. Click a path to copy the full path of its folder.
+
 The similarity slider only affects **Very similar** matches; identical ones always appear. The default of 0.98 finds light recompression. Lower values find more resized or heavily compressed copies, but also more look-alikes.
 
 With two folders, each column’s button steps through **Select identical**, **Select all**, and **Select none**. With one folder, the first step is **Select extra copies**, which leaves the first listed image of each identical set unselected. **Move to Trash** asks for confirmation and warns you when no copy would remain. Just before moving a file, Locallery checks that it hasn’t changed since the comparison, and that the copy you kept still exists unchanged. Files are never deleted permanently: if the system Trash can’t take one, it stays where it is.

@@ -515,7 +515,7 @@
       </button>
     </div>
   </aside>
-  <main>
+  <main class={{ wide: mode === 'duplicates' }}>
     {#if !progress || progress.busy}
       <section class="index-screen">
         <div class="eyebrow">MAKING CONNECTIONS</div>

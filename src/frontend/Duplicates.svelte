@@ -12,7 +12,9 @@
   } from '../shared/types';
   import { api } from './api';
   import {
+    comparePaths,
     filterGroups,
+    folderPath,
     matchHelp,
     matchLabels,
     nextSelection,
@@ -69,6 +71,8 @@
   let outcome = $state.raw<TrashResult | null>(null);
   let viewer = $state.raw<ImageItem | null>(null);
   let viewerItems = $state.raw<ImageItem[]>([]);
+  let copied = $state.raw<{ key: string; ok: boolean } | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   let version = 0;
 
   let groups = $derived(filterGroups(result?.groups ?? [], filter));
@@ -85,6 +89,30 @@
     } catch {
       return 0.98;
     }
+  }
+
+  async function copyFolder(item: DuplicateItem, key: string) {
+    let ok = true;
+    try {
+      await navigator.clipboard.writeText(folderPath(item, galleries));
+    } catch {
+      ok = false;
+    }
+    clearTimeout(copiedTimer);
+    copied = { key, ok };
+    copiedTimer = setTimeout(() => (copied = null), 2000);
+  }
+
+  $effect(() => () => clearTimeout(copiedTimer));
+
+  /** Path parts by column, compared across the whole group. */
+  function groupPaths(group: DuplicateGroup) {
+    const paths = [...group.left, ...group.right].map((item) => item.path);
+    const parts = comparePaths(paths);
+    return {
+      left: parts.slice(0, group.left.length),
+      right: parts.slice(group.left.length),
+    };
   }
 
   async function loadFolders(id: string) {
@@ -373,10 +401,12 @@
   </div>
   <ul class="duplicate-groups" aria-label="Matching images">
     {#each groups as group (group.id)}
+      {const paths = $derived(groupPaths(group))}
       <li class={within ? 'duplicate-single' : 'duplicate-columns'}>
         {#each columns as side (side)}
           <div>
-            {#each group[side] as item (item.id)}
+            {#each group[side] as item, index (item.id)}
+              {const key = $derived(`${side}-${item.id}`)}
               <div class={{ duplicate: true, ticked: selected.has(item.id) }}>
                 <button
                   class="duplicate-image"
@@ -385,34 +415,67 @@
                 >
                   <img src={preview(item)} alt="" loading="lazy" />
                 </button>
-                <label>
+                <div class="duplicate-details">
                   <input
+                    id={`select-${key}`}
                     type="checkbox"
                     aria-label={`Select ${item.path}${within ? '' : ` on the ${side}`}`}
                     checked={selected.has(item.id)}
                     disabled={trashing}
                     onchange={() => toggle(item.id)}
                   />
-                  <span>
-                    <strong title={item.path}>{item.path}</strong>
-                    <small>
-                      {item.originalWidth
-                        ? `${item.originalWidth} × ${item.originalHeight} · `
-                        : ''}{fileSize(item.size)}
-                    </small>
-                    <small
-                      class={`match match-${item.match}`}
-                      title={matchHelp[item.match]}
+                  <div>
+                    <button
+                      class="duplicate-path"
+                      aria-label={`Copy folder path of ${item.path}`}
+                      title={`Copy folder path: ${folderPath(item, galleries)}`}
+                      onclick={() => copyFolder(item, key)}
                     >
-                      {matchLabels[item.match]}{item.match === 'similar' &&
-                      item.score !== undefined
-                        ? ` · ${item.score.toFixed(3)}`
-                        : item.match === 'pixels'
-                          ? ' · metadata may differ'
-                          : ''}
-                    </small>
-                  </span>
-                </label>
+                      {#each paths[side][index] as part, i (i)}<span
+                          class={{ same: part.same }}
+                        >
+                          {part.text}
+                        </span>{/each}<svg
+                        viewBox="0 0 16 16"
+                        aria-hidden="true"
+                      >
+                        {#if copied?.key === key && copied.ok}
+                          <path d="m3 8.5 3.5 3.5L13 4.5" />
+                        {:else}
+                          <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                          <path
+                            d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"
+                          />
+                        {/if}
+                      </svg>
+                    </button>
+                    <span class="copy-status" role="status">
+                      {copied?.key === key
+                        ? copied.ok
+                          ? 'Folder path copied'
+                          : 'Could not copy'
+                        : ''}
+                    </span>
+                    <label for={`select-${key}`}>
+                      <small>
+                        {item.originalWidth
+                          ? `${item.originalWidth} × ${item.originalHeight} · `
+                          : ''}{fileSize(item.size)}
+                      </small>
+                      <small
+                        class={`match match-${item.match}`}
+                        title={matchHelp[item.match]}
+                      >
+                        {matchLabels[item.match]}{item.match === 'similar' &&
+                        item.score !== undefined
+                          ? ` · ${item.score.toFixed(3)}`
+                          : item.match === 'pixels'
+                            ? ' · metadata may differ'
+                            : ''}
+                      </small>
+                    </label>
+                  </div>
+                </div>
               </div>
             {/each}
           </div>

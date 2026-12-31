@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test';
 import {
+  comparePaths,
+  folderPath,
   filterGroups,
   nextSelection,
   trashPlan,
@@ -136,4 +138,42 @@ test('losing the last byte-identical copy leaves a pixel match', () => {
   expect(ids(trashPlan([group], new Set(['a'])))).toEqual([
     { id: 'a', keep: ['b'] },
   ]);
+});
+
+/** Mark the parts that differ with brackets. */
+const marked = (...paths: string[]) =>
+  comparePaths(paths).map((parts) =>
+    parts.map(({ text, same }) => (same ? text : `[${text}]`)).join(''),
+  );
+
+test('paths show only the words that differ', () => {
+  expect(
+    marked('A/2017-12-13 - Cat/IMG_1.jpg', 'A/2017-12-23 - Cat/IMG_1.jpg'),
+  ).toEqual([
+    'A/2017-12-[13] - Cat/IMG_1.jpg',
+    'A/2017-12-[23] - Cat/IMG_1.jpg',
+  ]);
+  // The same folder is faded as a whole.
+  expect(marked('A/B/IMG_1.jpg', 'A/B/IMG_2.jpg', 'A/B/IMG_1.jpg')).toEqual([
+    'A/B/IMG_[1].jpg',
+    'A/B/IMG_[2].jpg',
+    'A/B/IMG_[1].jpg',
+  ]);
+  // Different depths line up from both ends.
+  expect(marked('A/x.jpg', 'A/B/C/x.jpg')).toEqual([
+    'A/x.jpg',
+    'A/[B]/[C]/x.jpg',
+  ]);
+  expect(marked()).toEqual([]);
+});
+
+test('the copied folder path is absolute', () => {
+  const at = (path: string, root: string) =>
+    folderPath({ ...item('a', 'file'), path, galleryId: 'g' }, [
+      { id: 'g', name: 'G', path: root, status: 'ready', count: 1 },
+    ]);
+  expect(at('A/B/x.jpg', '/pics')).toBe('/pics/A/B');
+  expect(at('x.jpg', '/pics')).toBe('/pics');
+  expect(at('A/x.jpg', '/')).toBe('/A');
+  expect(at('A/B/x.jpg', 'C:\\pics')).toBe('C:\\pics\\A\\B');
 });

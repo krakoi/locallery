@@ -272,8 +272,8 @@ test('duplicates are selected per column and trashed after confirmation', async 
   const right = () =>
     find<HTMLButtonElement>('.duplicate-header > div:last-child button');
   const ticked = () =>
-    [...document.querySelectorAll('.duplicate.ticked strong')].map(
-      (element) => element.textContent,
+    [...document.querySelectorAll('.duplicate.ticked .duplicate-path')].map(
+      (element) => element.textContent?.trim(),
     );
   const labels = [];
   for (const expected of [['c.png'], ['c.png', 'd.png'], [], ['c.png']]) {
