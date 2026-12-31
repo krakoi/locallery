@@ -28,6 +28,7 @@ def cache_miss(error):
             (
                 "Can't load tokenizer for",
                 "Can't load image processor for",
+                "Can't load feature extractor for",
                 "Can't load video processor for",
             )
         )
