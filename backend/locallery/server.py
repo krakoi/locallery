@@ -23,11 +23,15 @@ from .config import (
     choose_library,
     read_config,
 )
+from .embedding import MODEL
+from .images import is_tiff, to_jpeg
 from .indexer import initial_progress
 from .service import Service
 
 DIST = Path(__file__).resolve().parents[2] / "dist"
 SHUTDOWN_TIMEOUT = 5
+# Browsers must not write the user's photos to disk.
+MEDIA_HEADERS = {"cache-control": "no-store", "x-content-type-options": "nosniff"}
 # A terminal and the Bun launcher can both deliver the same Ctrl+C.
 DUPLICATE_SIGNAL_WINDOW = 0.1
 
@@ -56,15 +60,6 @@ def origin_allowed(origin, host):
         return ipaddress.ip_address(name).is_loopback
     except ValueError:
         return False
-
-
-def not_modified(request, response):
-    """Starlette sets validators on files but does not evaluate them."""
-    tags = request.headers.get("if-none-match")
-    if tags is None:
-        return False
-    values = {tag.strip().removeprefix("W/") for tag in tags.split(",")}
-    return "*" in values or response.headers["etag"] in values
 
 
 class GalleryServer(uvicorn.Server):
@@ -221,7 +216,7 @@ def create_app(config=None, embedder_factory=None):
         loop = asyncio.get_running_loop()
         scan_task = asyncio.create_task(call(service.rescan))
         print(
-            f"Locallery → http://{config.host}:{config.port} · Transformers → {config.model}",
+            f"Locallery → http://{config.host}:{config.port} · Transformers → {MODEL}",
             flush=True,
         )
         try:
@@ -254,7 +249,8 @@ def create_app(config=None, embedder_factory=None):
             return JSONResponse({"error": "Server is shutting down"}, status_code=503)
         if (
             request.url.path.startswith("/api/")
-            and request.url.path not in ("/api/status", "/api/events", "/api/rescan")
+            and request.url.path
+            not in ("/api/status", "/api/events", "/api/rescan", "/api/reindex")
             and state["progress"]["busy"]
         ):
             return JSONResponse({"error": "Indexing is underway"}, status_code=503)
@@ -313,7 +309,6 @@ def create_app(config=None, embedder_factory=None):
 
     @app.post("/api/rescan")
     async def rescan(request: Request):
-        nonlocal scan_task
         body = await read_json(request, 10000)
         gallery_id, confirm_empty = body.get("galleryId"), body.get("confirmEmpty")
         if gallery_id is not None and all(
@@ -325,6 +320,19 @@ def create_app(config=None, embedder_factory=None):
             confirm_empty and gallery_id is None
         ):
             raise ValueError("Invalid confirmEmpty")
+        return start_scan(gallery_id, bool(confirm_empty))
+
+    @app.post("/api/reindex")
+    async def reindex():
+        """Delete an index of another version, once the user has confirmed it."""
+        if state["progress"]["stage"] != "outdated":
+            return JSONResponse(
+                {"error": "The index does not need to be rebuilt"}, status_code=409
+            )
+        return start_scan(None, False, True)
+
+    def start_scan(*args):
+        nonlocal scan_task
         if (
             state["progress"]["busy"]
             or state["pending"]
@@ -332,9 +340,7 @@ def create_app(config=None, embedder_factory=None):
         ):
             return JSONResponse({"error": "A job is already running"}, status_code=409)
         publish(initial_progress())
-        scan_task = asyncio.create_task(
-            call(service.rescan, gallery_id, bool(confirm_empty))
-        )
+        scan_task = asyncio.create_task(call(service.rescan, *args))
         return JSONResponse({"accepted": True}, status_code=202)
 
     async def exclusive(function, *args):
@@ -432,26 +438,24 @@ def create_app(config=None, embedder_factory=None):
     async def image(image_id: str):
         return await call(service.get_image, image_id)
 
-    @app.get("/api/images/{image_id}/{kind}")
-    async def image_file(request: Request, image_id: str, kind: str):
-        if kind not in ("preview", "original"):
-            return JSONResponse({"error": "Not found"}, status_code=404)
-        file = await call(service.image_file, image_id, kind)
-        response = FileResponse(
-            file,
-            stat_result=file.stat(),
-            media_type="image/jpeg" if kind == "preview" else None,
-            headers={"cache-control": "no-cache", "x-content-type-options": "nosniff"},
-        )
-        if not_modified(request, response):
-            return Response(
-                status_code=304,
-                headers={
-                    name: response.headers[name]
-                    for name in ("cache-control", "etag", "last-modified")
-                },
-            )
-        return response
+    @app.get("/api/images/{image_id}/thumbnail")
+    async def thumbnail(image_id: str):
+        data = await call(service.thumbnail, image_id)
+        return Response(data, media_type="image/avif", headers=MEDIA_HEADERS)
+
+    @app.get("/api/images/{image_id}/view")
+    async def view(image_id: str):
+        """The original, converted only if browsers cannot show its format."""
+        file = await call(service.original_file, image_id)
+        if await asyncio.to_thread(is_tiff, file):
+            data = await asyncio.to_thread(to_jpeg, file)
+            return Response(data, media_type="image/jpeg", headers=MEDIA_HEADERS)
+        return FileResponse(file, headers=MEDIA_HEADERS)
+
+    @app.get("/api/images/{image_id}/original")
+    async def original(image_id: str):
+        file = await call(service.original_file, image_id)
+        return FileResponse(file, headers=MEDIA_HEADERS)
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD"])
     async def frontend(path: str):

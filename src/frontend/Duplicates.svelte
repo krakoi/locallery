@@ -23,7 +23,7 @@
     type KindFilter,
     type Side,
   } from './duplicates';
-  import { fileSize, plural, preview } from './format';
+  import { fileSize, plural, thumbnail } from './format';
   import { modal } from './modal';
   import Viewer from './Viewer.svelte';
 
@@ -413,7 +413,7 @@
                   aria-label={`View ${item.path}`}
                   onclick={() => open(group, item)}
                 >
-                  <img src={preview(item)} alt="" loading="lazy" />
+                  <img src={thumbnail(item)} alt="" loading="lazy" />
                 </button>
                 <div class="duplicate-details">
                   <input
@@ -458,9 +458,7 @@
                     </span>
                     <label for={`select-${key}`}>
                       <small>
-                        {item.originalWidth
-                          ? `${item.originalWidth} × ${item.originalHeight} · `
-                          : ''}{fileSize(item.size)}
+                        {item.width} × {item.height} · {fileSize(item.size)}
                       </small>
                       <small
                         class={`match match-${item.match}`}

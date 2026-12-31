@@ -25,7 +25,7 @@ for argument in "$@"; do
 done
 
 missing=0
-for dependency in bun uv cjpegli; do
+for dependency in bun uv; do
   if ! command -v "$dependency" >/dev/null 2>&1; then
     printf 'Missing dependency: %s (see README.md for installation links).\n' "$dependency" >&2
     missing=1
@@ -34,9 +34,9 @@ done
 if [[ "$missing" == 1 ]]; then
   exit 1
 fi
-for dependency in ffmpeg ffprobe; do
+for dependency in ffmpeg ffprobe cjpegli; do
   if ! command -v "$dependency" >/dev/null 2>&1; then
-    printf '%s is missing; install FFmpeg for video indexing, or set video.enabled: false.\n' "$dependency" >&2
+    printf '%s is missing; install FFmpeg and cjpegli for video indexing, or set video.enabled: false.\n' "$dependency" >&2
   fi
 done
 
@@ -102,6 +102,16 @@ printf 'Installing dependencies with the %s PyTorch build...\n' "$selection"
 bun install --frozen-lockfile
 uv sync --locked --extra "$selection"
 bun run build
+
+printf 'Building the SVT-AV1-HDR thumbnail encoder...\n'
+encoder_log="$repo_dir/native/build.log"
+if "$BASH" "$repo_dir/scripts/build-encoder.sh" > "$encoder_log" 2>&1; then
+  printf 'SVT-AV1-HDR is ready.\n'
+else
+  while IFS= read -r line; do last_line="$line"; done < "$encoder_log"
+  printf 'SVT-AV1-HDR was not built, so Pillow will create thumbnails: %s\n' "${last_line:-unknown error}" >&2
+  printf 'It needs Git, a C compiler, CMake and NASM. Details: %s\n' "$encoder_log" >&2
+fi
 
 "$repo_dir/.venv/bin/python" - "$selection" <<'PY'
 import sys

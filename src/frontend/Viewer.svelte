@@ -1,7 +1,8 @@
 <script lang="ts">
   import type { ImageItem } from '../shared/types';
-  import { durationLabel, preview } from './format';
+  import { durationLabel, original } from './format';
   import { modal } from './modal';
+  import Photo from './Photo.svelte';
   import VideoPlayer from './VideoPlayer.svelte';
 
   let {
@@ -59,11 +60,9 @@
       <div class="viewer-image">
         <button aria-label="Previous item" onclick={() => move(-1)}>
           ←
-        </button>{#if item.mediaType === 'video'}
-          {#key item.id}
-            <VideoPlayer {item} />
-          {/key}
-        {:else}<img src={preview(item)} alt={item.name} />{/if}<button
+        </button>{#key item.id}{#if item.mediaType === 'video'}<VideoPlayer
+              {item}
+            />{:else}<Photo {item} />{/if}{/key}<button
           aria-label="Next item"
           onclick={() => move(1)}
         >
@@ -73,17 +72,13 @@
       <div class="viewer-bottom">
         <span class="truncate">
           {item.path}<small>
-            {item.width} × {item.height} preview{item.mediaType === 'video'
+            {item.width} × {item.height}{item.mediaType === 'video'
               ? ` · ${durationLabel(item.duration)} video`
               : ''}
           </small>
         </span>
         <div>
-          <a
-            href={`/api/images/${item.id}/original`}
-            target="_blank"
-            rel="noreferrer"
-          >
+          <a href={original(item)} target="_blank" rel="noreferrer">
             Open original ↗
           </a>{#if onsimilar}<button onclick={() => item && onsimilar(item)}>
               ✳ Find similar

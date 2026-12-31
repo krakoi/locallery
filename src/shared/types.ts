@@ -13,6 +13,7 @@ export interface ImageItem {
   name: string;
   path: string;
   folderId: string;
+  /** Of the original as displayed, not of its thumbnail. */
   width: number;
   height: number;
   mediaType: 'image' | 'video';
@@ -58,8 +59,6 @@ export interface ImageReference {
 export interface DuplicateItem extends ImageItem {
   hash: string;
   size: number;
-  originalWidth: number | null;
-  originalHeight: number | null;
   /** The strongest match on the other side. */
   match: MatchKind;
   /** Images on the other side with an identical file or identical pixels. */
@@ -126,7 +125,9 @@ export interface Progress {
     | 'grouping'
     | 'ready'
     | 'stopped'
-    | 'error';
+    | 'error'
+    /** Another version made the index; it waits for the user's confirmation. */
+    | 'outdated';
   discovered: number;
   processed: number;
   total: number;
@@ -138,6 +139,8 @@ export interface Progress {
   etaSeconds: number | null;
   message: string;
   errors: { path: string; message: string }[];
+  /** While outdated: galleries that a rebuild has to leave out for now. */
+  unavailable: string[];
   startedAt: number | null;
 }
 

@@ -15,6 +15,7 @@
     "lint": "eslint . --max-warnings 0 && .venv/bin/ruff check backend scripts",
     "lint:fix": "eslint . --fix --max-warnings 0 && .venv/bin/ruff check backend scripts --fix",
     "benchmark": ".venv/bin/python -m locallery.benchmark",
+    "check:embeddings": ".venv/bin/python -m locallery.check_embeddings",
     "benchmark:indexing": ".venv/bin/python -m locallery.benchmark_indexing",
     "format": "prettier --write src scripts tests vite.config.ts svelte.config.js eslint.config.js package.json tsconfig.json && .venv/bin/ruff format backend scripts"
   },

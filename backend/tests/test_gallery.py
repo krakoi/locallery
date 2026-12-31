@@ -1,3 +1,4 @@
+import io
 import time
 
 import numpy as np
@@ -5,9 +6,9 @@ import pytest
 from fastapi.testclient import TestClient
 from locallery.config import Config, Gallery, read_config
 from locallery.db import folder_id, image_id, open_database
-from locallery.embedding import Embedder, normalize
+from locallery.embedding import REVISION, Embedder, normalize
 from locallery.groups import generate_groups
-from locallery.images import make_preview
+from locallery.images import read_picture
 from locallery.indexer import scan
 from locallery.server import create_app
 from locallery.service import Service
@@ -17,15 +18,17 @@ from PIL import Image
 
 class FakeEmbedder:
     def __init__(self, config=None):
-        self.fingerprint = "python-fixture-v1"
         self.calls = []
         self.fail = False
 
     def load(self):
         pass
 
-    def embed_images(self, paths):
-        return np.stack([self.embed(image=path) for path in paths])
+    def prepare_image(self, bitmap):
+        return bitmap
+
+    def embed_images(self, bitmaps):
+        return np.stack([self.embed(image=bitmap) for bitmap in bitmaps])
 
     def embed(self, query=None, image=None):
         self.calls.append((query, image))
@@ -33,10 +36,7 @@ class FakeEmbedder:
             raise ValueError("Invalid embedding")
         vector = np.zeros(768, dtype=np.float32)
         if image:
-            with Image.open(image) as source:
-                vector[:3] = (
-                    np.asarray(source.convert("RGB").resize((1, 1)))[0, 0] / 255
-                )
+            vector[:3] = np.asarray(image.resize((1, 1)))[0, 0] / 255
         if query:
             vector[{"red": 0, "green": 1, "blue": 2}.get(query, 0)] += 2
         return normalize(vector)
@@ -79,8 +79,8 @@ def test_configuration_bootstrap_and_legacy_settings(tmp_path):
         "library:\n  path: photos\nembedding:\n  base_url: http://127.0.0.1:4096/v1\n  device: cpu\n"
     )
     assert read_config(tmp_path, global_dir).galleries[0].path == tmp_path / "photos"
-    local.write_text("embedding:\n  dtype: float16\n")
-    with pytest.raises(ValueError, match="float16"):
+    local.write_text("embedding:\n  layers: 3\n")
+    with pytest.raises(ValueError, match="layers"):
         read_config(tmp_path, global_dir)
     local.write_text("library:\n  path: .locallery/data\n")
     with pytest.raises(ValueError, match="outside"):
@@ -100,13 +100,17 @@ def test_incremental_source_preservation_and_restart(library):
     before = source.read_bytes(), source.stat().st_mtime_ns
     complete, progress = rescan(library)
     assert complete and progress["indexed"] == 1
-    row = db.execute("SELECT * FROM assets").fetchone()
-    assert (row["width"], row["height"]) == (1280, 640)
-    with Image.open(row["cache"]) as preview:
-        assert preview.format == "JPEG"
+    row = db.execute(
+        "SELECT * FROM contents c JOIN thumbnails t ON t.content_id=c.id"
+    ).fetchone()
+    # The record describes the original; the model saw a smaller bitmap.
+    assert (row["width"], row["height"]) == (2000, 1000)
+    assert embedder.calls[0][1].size == (1280, 640)
+    with Image.open(io.BytesIO(row["data"])) as thumbnail:
+        assert thumbnail.format == "AVIF" and thumbnail.size == (640, 320)
     assert before == (source.read_bytes(), source.stat().st_mtime_ns)
     assert rescan(library)[1]["unchanged"] == 1
-    # A fresh connection and fresh worker retain the same cache identity.
+    # A fresh connection and model reuse everything.
     restarted = open_database(config)
     try:
         fresh = FakeEmbedder()
@@ -148,15 +152,13 @@ def test_unreadable_failure_retry_and_unavailable_root(library):
     assert db.execute("SELECT count(*) FROM images").fetchone()[0] == 2
 
 
-def test_fingerprint_change_and_exclusions(library):
+def test_exclusions(library):
     config, db, embedder = library
     source = image(config, "red.png")
     hidden = config.galleries[0].path / ".locallery"
     hidden.mkdir()
     (hidden / "ignored.png").write_bytes(source.read_bytes())
     (config.galleries[0].path / "link.png").symlink_to(source)
-    assert rescan(library)[1]["indexed"] == 1
-    embedder.fingerprint = "python-fixture-v2"
     assert rescan(library)[1]["indexed"] == 1
     assert db.execute("SELECT count(*) FROM images").fetchone()[0] == 1
 
@@ -167,10 +169,8 @@ def test_orientation_and_no_upscale(library):
     exif = Image.Exif()
     exif[274] = 6
     Image.new("RGB", (60, 30), "red").save(source, exif=exif)
-    cache, width, height = make_preview(source, "oriented", config.storage)
-    assert (width, height) == (30, 60)
-    with Image.open(cache) as preview:
-        assert 274 not in preview.getexif()
+    picture = read_picture(source)
+    assert (picture.width, picture.height) == picture.bitmap.size == (30, 60)
 
 
 def test_descendant_scope_reference_refinement_and_groups(library):
@@ -213,7 +213,14 @@ def test_descendant_scope_reference_refinement_and_groups(library):
         }
     )
     assert all(item["id"] != reference for item in results["items"])
-    assert embedder.calls[-1][0] == "blue" and embedder.calls[-1][1].endswith(".jpg")
+    # The model sees the original again, not its thumbnail.
+    query, bitmap = embedder.calls[-1]
+    assert query == "blue" and bitmap.getpixel((0, 0)) == (255, 0, 0)
+    (config.galleries[0].path / "trip/red.png").unlink()
+    request = {"galleryId": config.galleries[0].id, "referenceImageId": reference}
+    with pytest.raises(ValueError, match="original photo is needed"):
+        service.search(request | {"query": "blue"})
+    assert service.search(request)["total"] == 3
     generate_groups(db, config.galleries[0].id, lambda done, total: None)
     assert (
         db.execute("SELECT count(*) FROM images WHERE group_id IS NOT NULL").fetchone()[
@@ -269,8 +276,8 @@ def test_http_blocking_contract_rescan_errors_and_pagination(tmp_path):
         assert response["total"] == 1 and response["pageSize"] == 1
         reference = response["items"][0]["id"]
         assert (
-            client.get(f"/api/images/{reference}/preview").headers["content-type"]
-            == "image/jpeg"
+            client.get(f"/api/images/{reference}/thumbnail").headers["content-type"]
+            == "image/avif"
         )
         assert client.get(f"/api/images/{reference}/original").status_code == 200
         assert (
@@ -324,10 +331,10 @@ def test_transformers_request_and_float32_pooling(monkeypatch):
 
     embedder = Embedder(None)
     embedder.processor, embedder.model, embedder.device = Processor(), Model(), "cpu"
-    result = embedder.embed("blue", "/cache/preview.jpg")
+    result = embedder.embed("blue", "bitmap")
     assert np.isclose(result[0], result[1]) and result[2] == 0
     content = recorded[0][0]["content"]
-    assert content[0] == {"type": "image", "url": "/cache/preview.jpg"}
+    assert content[0] == {"type": "image", "image": "bitmap"}
     assert content[1]["text"] == "task: search result | query: blue"
 
 
@@ -344,18 +351,18 @@ def test_scoped_approximate_ranking(library):
     db.execute("BEGIN")
     for index, vector in enumerate(vectors):
         db.execute(
-            "INSERT INTO assets(id,hash,fingerprint,cache,width,height,vector) VALUES (?,?,?,?,?,?,?)",
-            (str(index), str(index), "test", "unused", 1, 1, vector.tobytes()),
+            "INSERT INTO contents(id,hash,width,height,vector,media_type) VALUES (?,?,1,1,?,'image')",
+            (index, str(index), vector.tobytes()),
         )
         path = f"scope/{index}.jpg" if index < 10010 else f"scope-other/{index}.jpg"
         db.execute(
-            "INSERT INTO images(id,gallery_id,path,folder_id,size,mtime,status,asset_id) VALUES (?,?,?,?,1,'1','ready',?)",
+            "INSERT INTO images(id,gallery_id,path,folder_id,size,mtime,status,content_id) VALUES (?,?,?,?,1,'1','ready',?)",
             (
                 str(index),
                 config.galleries[0].id,
                 path,
                 "scope" if index < 10010 else "root",
-                str(index),
+                index,
             ),
         )
     db.execute("COMMIT")
@@ -368,16 +375,14 @@ def test_scoped_approximate_ranking(library):
 
 
 @pytest.mark.parametrize("custom_cache", [False, True])
-def test_model_load_pins_processor_and_weights_to_same_commit(
+def test_model_load_pins_every_part_to_one_revision(
     monkeypatch, tmp_path, custom_cache
 ):
     from types import SimpleNamespace
 
     import torch
     import transformers
-    from transformers.utils import hub
 
-    commit = "a" * 40
     calls = []
     cache_dir = tmp_path / "models" if custom_cache else None
     expected_cache = str(cache_dir) if cache_dir else None
@@ -411,12 +416,6 @@ def test_model_load_pins_processor_and_weights_to_same_commit(
         assert kwargs["config"].audio_config is None
         return Model()
 
-    def cached_config(*args, **kwargs):
-        assert kwargs["cache_dir"] == expected_cache
-        assert kwargs["local_files_only"] is True
-        return f"/cache/snapshots/{commit}/config.json"
-
-    monkeypatch.setattr(hub, "cached_file", cached_config)
     monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", load_config)
     monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", load_processor)
     monkeypatch.setattr(transformers.AutoModel, "from_pretrained", load_model)
@@ -429,8 +428,7 @@ def test_model_load_pins_processor_and_weights_to_same_commit(
         )
     )
     embedder.load()
-    assert calls == [("config", commit), ("processor", commit), ("model", commit)]
-    assert len(embedder.fingerprint) == 64
+    assert calls == [(part, REVISION) for part in ("config", "processor", "model")]
     embedder.load()
     assert len(calls) == 3
 

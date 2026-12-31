@@ -12,11 +12,12 @@ from pathlib import Path
 
 import numpy as np
 
+from .avif import choose_encoder
 from .config import SOURCE_ROOT, Config, Gallery
 from .db import open_database
-from .embedding import Embedder
-from .images import SUPPORTED, make_preview
-from .pipeline import ImagePipeline, is_device_oom
+from .embedding import Embedder, is_device_oom
+from .images import SUPPORTED, read_picture
+from .pipeline import ImagePipeline
 
 
 def sample_images(source, limit):
@@ -36,27 +37,28 @@ def sample_images(source, limit):
     return paths
 
 
-def verify_batches(embedder, caches, dtype):
-    singles = np.stack([embedder.embed(image=cache) for cache in caches])
+def verify_batches(embedder, bitmaps):
+    singles = np.stack([embedder.embed(image=bitmap) for bitmap in bitmaps])
+    prepared = [embedder.prepare_image(bitmap) for bitmap in bitmaps]
     minimum = 1.0
     for batch_size in (1, 2, 4, 8):
         batched = np.concatenate(
             [
-                embedder.embed_images(caches[offset : offset + batch_size])
-                for offset in range(0, len(caches), batch_size)
+                embedder.embed_images(prepared[offset : offset + batch_size])
+                for offset in range(0, len(bitmaps), batch_size)
             ]
         )
         minimum = min(minimum, float(np.min(np.sum(singles * batched, axis=1))))
-    threshold = 0.999 if dtype == "bfloat16" else 0.9999
+    threshold = 0.999
     if minimum < threshold:
         raise ValueError(f"Batched/single cosine {minimum:.8f} is below {threshold}")
     return {"minimum_cosine": minimum, "threshold": threshold}
 
 
-def warm_up(embedder, cache, batch_size):
+def warm_up(embedder, bitmap, batch_size):
     while True:
         try:
-            embedder.embed_images([cache] * batch_size)
+            embedder.embed_images([embedder.prepare_image(bitmap)] * batch_size)
             return
         except Exception as error:
             if not is_device_oom(error) or batch_size == 1:
@@ -75,10 +77,7 @@ def trial(args):
     config = Config(
         (Gallery(source, source.name),),
         storage,
-        model=args.model,
-        revision=args.revision,
         device=args.device,
-        dtype=args.dtype,
         cache_dir=args.cache_dir,
         preparation_workers=args.workers,
         batch_size=args.batch,
@@ -88,8 +87,8 @@ def trial(args):
         raise ValueError("No supported images in benchmark sample")
     embedder = Embedder(config)
     embedder.load()
-    cache, _, _ = make_preview(source / paths[0], "warmup", storage / "warmup")
-    warm_up(embedder, cache, args.batch)
+    choose_encoder()
+    warm_up(embedder, read_picture(source / paths[0]).bitmap, args.batch)
     if embedder.device.startswith("cuda"):
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -123,15 +122,13 @@ def trial(args):
             cuda_peak_mib=torch.cuda.max_memory_allocated() / 1024**2
             if embedder.device.startswith("cuda")
             else None,
-            fingerprint=embedder.fingerprint,
         )
         if counts["failed"]:
             raise ValueError("Benchmark scan reported failed files")
         if args.verify:
-            caches = [
-                row[0] for row in db.execute("SELECT cache FROM assets ORDER BY id")
-            ]
-            result["equivalence"] = verify_batches(embedder, caches, args.dtype)
+            # A few photos are enough, and all of them might not fit in memory.
+            bitmaps = [read_picture(source / path).bitmap for path in paths[:32]]
+            result["equivalence"] = verify_batches(embedder, bitmaps)
         return result
     finally:
         db.close()
@@ -142,9 +139,6 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("--limit", type=int, default=64)
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--dtype", choices=["float32", "bfloat16"], default="float32")
-    parser.add_argument("--model", default="google/embeddinggemma-2")
-    parser.add_argument("--revision")
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument(
         "--verify",
@@ -190,13 +184,7 @@ def main():
                 str(args.limit),
                 "--device",
                 args.device,
-                "--dtype",
-                args.dtype,
-                "--model",
-                args.model,
             ]
-            if args.revision:
-                command += ["--revision", args.revision]
             if args.cache_dir:
                 command += ["--cache-dir", str(args.cache_dir)]
             if args.verify and not results:
@@ -212,7 +200,6 @@ def main():
             )
             document = dict(
                 device=args.device,
-                dtype=args.dtype,
                 files=sample_images(args.source.resolve(), args.limit),
                 trial_storage=str(run),
                 results=results,

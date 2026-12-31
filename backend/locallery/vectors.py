@@ -73,7 +73,7 @@ class Vectors:
                 key = int(key)
                 if key != excluded_key:
                     row = self.db.execute(
-                        "SELECT a.vector FROM images i JOIN assets a ON a.id=i.asset_id WHERE i.key=? AND i.status='ready'",
+                        "SELECT c.vector FROM images i JOIN contents c ON c.id=i.content_id WHERE i.key=? AND i.status='ready'",
                         (key,),
                     ).fetchone()
                     if row:

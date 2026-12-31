@@ -1,7 +1,10 @@
 """Report and reclaim Locallery's own derived data. Never touches source media."""
 
 import shutil
-from pathlib import Path
+
+from .db import transaction
+
+COMPACT_SHARE, COMPACT_BYTES = 0.25, 100_000_000
 
 
 def tree_size(path):
@@ -10,39 +13,34 @@ def tree_size(path):
     return path.stat().st_size if path.is_file() else 0
 
 
-def cache_path(storage, asset):
-    """A video keeps a folder of frames; an image keeps one preview."""
-    root = "videos" if asset["media_type"] == "video" else "previews"
-    path = Path(asset["cache"])
-    path = path.parent if asset["media_type"] == "video" else path
-    return path if path.parent == storage / root else None
+def content_sizes(db, storage, condition):
+    """Map each matching content to its bytes, counting a video's frames."""
+    return {
+        row["id"]: row["bytes"]
+        + (
+            tree_size(storage / "videos" / row["hash"])
+            if row["media_type"] == "video"
+            else 0
+        )
+        for row in db.execute(
+            f"SELECT c.id,c.hash,c.media_type,length(c.vector)+ifnull(length(t.data),0) AS bytes FROM contents c LEFT JOIN thumbnails t ON t.content_id=c.id WHERE {condition}"
+        )
+    }
 
 
-def asset_size(storage, asset):
-    path = cache_path(storage, asset)
-    return asset["vector_size"] + (tree_size(path) if path else 0)
-
-
-def assets(db, condition, args=()):
-    return db.execute(
-        f"SELECT id,cache,media_type,length(vector) AS vector_size FROM assets a WHERE {condition}",
-        args,
-    ).fetchall()
-
-
-UNUSED = "NOT EXISTS (SELECT 1 FROM images i WHERE i.asset_id=a.id)"
+UNUSED = "NOT EXISTS (SELECT 1 FROM images i WHERE i.content_id=c.id)"
 
 
 def orphans(db, storage):
-    """Cache entries that no asset owns, such as leftovers of interrupted scans."""
-    owned = {cache_path(storage, asset) for asset in assets(db, "1")}
-    return [
-        path
-        for root in ("previews", "videos")
-        if (storage / root).is_dir()
-        for path in (storage / root).iterdir()
-        if path not in owned
-    ]
+    """Frame folders that no video owns, such as leftovers of interrupted scans."""
+    owned = {
+        row["hash"]
+        for row in db.execute("SELECT hash FROM contents WHERE media_type='video'")
+    }
+    folder = storage / "videos"
+    if not folder.is_dir():
+        return []
+    return [path for path in folder.iterdir() if path.name not in owned]
 
 
 def summary(db, storage, open_ids):
@@ -56,22 +54,21 @@ def summary(db, storage, open_ids):
     }
     owners = {}
     for row in db.execute(
-        "SELECT DISTINCT asset_id,gallery_id FROM images WHERE asset_id IS NOT NULL"
+        "SELECT DISTINCT content_id,gallery_id FROM images WHERE content_id IS NOT NULL"
     ):
-        owners.setdefault(row["asset_id"], set()).add(row["gallery_id"])
+        owners.setdefault(row["content_id"], set()).add(row["gallery_id"])
     # Data that several closed galleries share goes only once all of them are gone.
     shared = {}
-    for asset in assets(db, f"NOT {UNUSED}"):
-        galleries = owners[asset["id"]]
+    for content, size in content_sizes(db, storage, f"NOT {UNUSED}").items():
+        galleries = owners[content]
         if not galleries <= closed.keys():
             continue
-        size = asset_size(storage, asset)
         if len(galleries) == 1:
             closed[next(iter(galleries))]["bytes"] += size
         else:
             key = tuple(sorted(galleries))
             shared[key] = shared.get(key, 0) + size
-    unused = sum(asset_size(storage, asset) for asset in assets(db, UNUSED))
+    unused = sum(content_sizes(db, storage, UNUSED).values())
     unused += sum(tree_size(path) for path in orphans(db, storage))
     return dict(
         galleries=list(closed.values()),
@@ -88,21 +85,39 @@ def clean_up(db, storage, gallery_ids, open_ids):
             raise ValueError("An open gallery cannot be forgotten")
         if gallery_id not in known:
             raise ValueError("Gallery not found")
-    db.execute("BEGIN")
-    try:
+    with transaction(db):
         for gallery_id in gallery_ids:
             for table in ("images", "folders", "groups"):
                 db.execute(f"DELETE FROM {table} WHERE gallery_id=?", (gallery_id,))
             db.execute("DELETE FROM galleries WHERE id=?", (gallery_id,))
-        db.execute(f"DELETE FROM assets AS a WHERE {UNUSED}")
-        db.execute("COMMIT")
-    except Exception:
-        db.execute("ROLLBACK")
-        raise
-    # Records go first: an interrupted cleanup leaves orphans, not broken images.
+        db.execute(f"DELETE FROM contents AS c WHERE {UNUSED}")
+        db.execute(
+            "DELETE FROM thumbnails WHERE content_id NOT IN (SELECT id FROM contents)"
+        )
+    # Records go first: an interrupted cleanup leaves orphans, not broken videos.
     for path in orphans(db, storage):
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
         else:
             path.unlink()
+    compact(db, storage)
+
+
+def compact(db, storage):
+    """Give unused space back to the disk once enough of the file is unused."""
+    page, pages, free = (
+        db.execute(f"PRAGMA {name}").fetchone()[0]
+        for name in ("page_size", "page_count", "freelist_count")
+    )
+    if free * page < COMPACT_BYTES or free < COMPACT_SHARE * pages:
+        return
+    # SQLite writes the used part twice: to a temporary copy, and to its log.
+    needed = 2 * (pages - free) * page
+    if shutil.disk_usage(storage).free < needed:
+        print(
+            f"The index has {free * page // 1_000_000} MB of unused space, but the disk lacks room to compact it",
+            flush=True,
+        )
+        return
     db.execute("VACUUM")
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()

@@ -9,6 +9,8 @@ import svelteConfig from './svelte.config.js';
 export default defineConfig(
   {
     ignores: [
+      'native/build/',
+      'third_party/',
       'node_modules/**',
       '.venv/**',
       '.locallery/**',
@@ -29,12 +31,7 @@ export default defineConfig(
     languageOptions: { globals: globals.browser },
   },
   {
-    files: [
-      'scripts/**/*.ts',
-      'tests/**/*.ts',
-      '*.js',
-      '*.ts',
-    ],
+    files: ['scripts/**/*.ts', 'tests/**/*.ts', '*.js', '*.ts'],
     languageOptions: { globals: { ...globals.node, Bun: 'readonly' } },
   },
   {
