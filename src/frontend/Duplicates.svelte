@@ -34,7 +34,7 @@
   }: {
     galleries: Gallery[];
     galleryId: string;
-    ontrash: () => void;
+    ontrash: () => Promise<void>;
   } = $props();
 
   const thresholdKey = 'locallery.duplicate-threshold.v1';
@@ -225,7 +225,7 @@
       // Keep only what could not be moved selected, if it is still listed.
       selected = new Set(response.failed.map((failure) => failure.id));
       changeFilter(filter);
-      ontrash();
+      await ontrash();
     } catch (e) {
       error = (e as Error).message;
     } finally {

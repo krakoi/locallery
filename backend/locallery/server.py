@@ -391,7 +391,14 @@ def create_app(config=None, embedder_factory=None):
 
     @app.post("/api/duplicates")
     async def find_duplicates(request: Request):
-        return await exclusive(service.find_duplicates, await read_json(request, 10000))
+        body = await read_json(request, 10000)
+        clean = {
+            key: text_field(body.get(key), key)
+            for key in ("leftFolderId", "rightFolderId")
+        }
+        return await exclusive(
+            service.find_duplicates, clean | dict(threshold=body.get("threshold"))
+        )
 
     @app.post("/api/trash")
     async def trash(request: Request):

@@ -41,13 +41,18 @@ class Service:
         self.report(self.progress | {"errors": list(self.progress["errors"])})
 
     def rescan(self, gallery_id=None, confirm_empty=False):
-        """Scan one gallery, or all of them when none is given."""
+        """Scan one gallery, or all of them when none is given.
+
+        Until a full scan has succeeded, other galleries may lack a vector index or
+        hold half-updated records, so one gallery alone cannot make the library ready.
+        """
+        scan_all = gallery_id is None or self.progress["stage"] != "ready"
         self.progress = initial_progress()
         try:
             chosen = [
                 gallery
                 for gallery in self.config.galleries
-                if gallery_id in (None, gallery.id)
+                if scan_all or gallery.id == gallery_id
             ]
             self.publish(message="Loading EmbeddingGemma 2")
             if self.db is None:
@@ -58,7 +63,9 @@ class Service:
 
             failed, errors = 0, []
             for gallery in chosen:
-                self.scan_gallery(gallery, confirm_empty, failed, errors)
+                # The user confirmed only the gallery they named.
+                confirmed = confirm_empty and gallery.id == gallery_id
+                self.scan_gallery(gallery, confirmed, failed, errors)
                 failed, errors = self.progress["failed"], self.progress["errors"]
             self.publish(
                 busy=False,

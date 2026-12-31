@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image, ImageOps
 from send2trash import send2trash
 
+from .cancellation import ScanCancelled
 from .db import IMAGE_SELECT, folder_scope, scope_clause, to_image, vector_from
 from .images import _to_srgb
 
@@ -34,7 +35,7 @@ def check_separate(left, right):
 def load_images(db, scope):
     clause, args = scope_clause(scope)
     return db.execute(
-        f"""SELECT i.key,i.id,i.path,i.hash,i.asset_id,a.cache,a.width,a.height,a.vector
+        f"""SELECT i.key,i.id,i.path,i.size,i.hash,i.asset_id,a.cache,a.width,a.height,a.vector
         FROM images i JOIN assets a ON a.id=i.asset_id
         WHERE i.status='ready' AND a.media_type='image'{clause}
         ORDER BY i.path COLLATE NOCASE""",
@@ -187,7 +188,8 @@ def compare(db, roots, left_folder, right_folder, threshold, workers, check_runn
                 copies[item].append(row["id"])
 
     for top in range(0, len(left), BLOCK):
-        for start in range(0, len(right), BLOCK):
+        # Within one folder, earlier blocks already covered these pairs.
+        for start in range(top if within else 0, len(right), BLOCK):
             check_running()
             values = (
                 left_vectors[top : top + BLOCK] @ right_vectors[start : start + BLOCK].T
@@ -227,7 +229,10 @@ def compare(db, roots, left_folder, right_folder, threshold, workers, check_runn
             ):
                 return False
             return same_pixels(*files, check_running)
-        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        except ScanCancelled:
+            raise
+        except Exception:
+            # Decoders raise many error types; one bad file must not end the comparison.
             return False
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -242,10 +247,7 @@ def compare(db, roots, left_folder, right_folder, threshold, workers, check_runn
     def item(position):
         side = int(position >= len(left))
         row = right[position - len(left)] if side else left[position]
-        image = db.execute(
-            IMAGE_SELECT.replace("SELECT ", "SELECT i.size,", 1) + " AND i.key=?",
-            (row["key"],),
-        ).fetchone()
+        image = db.execute(IMAGE_SELECT + " AND i.key=?", (row["key"],)).fetchone()
         width, height = original_size(source(side, row))
         return to_image(image) | dict(
             match=KINDS[kind[position]],
@@ -253,6 +255,7 @@ def compare(db, roots, left_folder, right_folder, threshold, workers, check_runn
             originalWidth=width,
             originalHeight=height,
             hash=row["hash"],
+            size=row["size"],
             copies=copies[position],
         )
 

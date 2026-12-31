@@ -141,6 +141,33 @@ def test_rescan_covers_only_the_chosen_gallery(world):
     assert paths(service, config.galleries[1]) == ["b.png"]
 
 
+def test_rescan_after_a_failure_covers_every_gallery(world, monkeypatch):
+    left, right, config, start = world
+    save(picture(1), left / "a.png")
+    shutil.copy(left / "a.png", right / "a.png")
+    start().close()
+    service = Service(config, lambda progress: None, FakeEmbedder)
+
+    def broken():
+        raise RuntimeError("no model")
+
+    monkeypatch.setattr(service.embedder, "load", broken)
+    service.rescan()
+    assert service.progress["stage"] == "error"
+    monkeypatch.undo()
+    (right / "a.png").rename(tmp := right.parent / "away.png")
+    service.rescan(config.galleries[0].id, confirm_empty=True)
+    # Confirming one gallery never drops the records of another.
+    assert [g["status"] for g in service.get_galleries()] == ["ready", "empty"]
+    tmp.rename(right / "a.png")
+    service.rescan(config.galleries[1].id)
+    group = compare(service)["groups"][0]
+    target = reference(group["right"][0]) | {"keep": [reference(group["left"][0])]}
+    monkeypatch.setattr(duplicates.trash, "__defaults__", (os.unlink,))
+    assert service.trash([target])["trashed"] == [target["id"]]
+    service.close()
+
+
 def test_errors_of_every_gallery_are_reported(world):
     left, right, _, start = world
     (left / "bad.png").write_text("no image")
@@ -373,6 +400,31 @@ def test_repeats_within_one_folder(world):
     request = [reference(items[1]) | {"keep": [reference(items[0])]}]
     assert service.trash(request)["trashed"] == [items[1]["id"]]
     assert first.exists() and not (left / "sub/z.png").exists()
+
+
+def test_repeats_across_blocks(world, monkeypatch):
+    left, _, config, start = world
+    monkeypatch.setattr(duplicates, "BLOCK", 2)
+    first = save(picture(1), left / "0.png")
+    for index in range(1, 5):
+        shutil.copy(first, left / f"{index}.png")
+    gallery = config.galleries[0].id
+    (group,) = compare(start(), 0.98, gallery, gallery)["groups"]
+    assert [len(set(item["copies"])) for item in group["left"]] == [4] * 5
+    assert [len(item["copies"]) for item in group["left"]] == [4] * 5
+
+
+def test_undecodable_candidate_does_not_end_the_comparison(world, monkeypatch):
+    left, right, _, start = world
+    save(picture(1), left / "a.png")
+    save(picture(1), right / "a.png", compress_level=1)
+    service = start()
+
+    def broken(*args):
+        raise EOFError("truncated")
+
+    monkeypatch.setattr(duplicates, "same_pixels", broken)
+    assert compare(service)["groups"][0]["left"][0]["match"] == "similar"
 
 
 def test_threshold_and_folder_choice(world):
@@ -648,6 +700,8 @@ def test_duplicate_endpoints(world):
         body = dict(leftFolderId=one["id"], rightFolderId=two["id"], threshold=0.98)
         group = client.post("/api/duplicates", json=body).json()["groups"][0]
         target, keep = (reference(group[side][0]) for side in ("right", "left"))
+        for bad in ({}, body | {"leftFolderId": {}}):
+            assert client.post("/api/duplicates", json=bad).status_code == 400
         for items in (None, [], ["x"], [target], [target | {"keep": [keep["id"]]}]):
             assert client.post("/api/trash", json={"items": items}).status_code == 400
         request = {"items": [target | {"keep": [keep]}]}
