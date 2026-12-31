@@ -5,15 +5,16 @@ Run: .venv/bin/python scripts/smoke-model.py /path/to/photos
 
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from locallery.config import Config, Gallery
 from locallery.service import Service
 
 source = Path(sys.argv[1]).resolve()
-storage = Path(".test-artifacts/python-real-model").resolve()
+storage = TemporaryDirectory(prefix="locallery-smoke-")
 gallery = Gallery(source, source.name)
 service = Service(
-    Config((gallery,), storage),
+    Config((gallery,), Path(storage.name)),
     lambda progress: (
         print(progress["stage"], progress["message"], flush=True)
         if not progress["busy"]
@@ -50,3 +51,4 @@ try:
     print("Unchanged scan reused", service.progress["unchanged"], "images")
 finally:
     service.close()
+    storage.cleanup()

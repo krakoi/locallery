@@ -21,7 +21,7 @@ def generate_groups(db, gallery_id, report, check_running=lambda: None):
     if not count:
         return
     rows = db.execute(
-        "SELECT a.vector FROM images i JOIN assets a ON a.id=i.asset_id WHERE i.status='ready' AND i.gallery_id=? ORDER BY i.id LIMIT 10000",
+        "SELECT c.vector FROM images i JOIN contents c ON c.id=i.content_id WHERE i.status='ready' AND i.gallery_id=? ORDER BY i.id LIMIT 10000",
         (gallery_id,),
     ).fetchall()
     sample = np.stack(

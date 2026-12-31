@@ -33,8 +33,6 @@ const duplicate = (id: string, match: string, copies: string[] = []) => ({
   copies,
   hash: `hash-${match === 'file' ? 'same' : id}`,
   size: 1000,
-  originalWidth: 40,
-  originalHeight: 30,
 });
 const comparison = {
   leftCount: 2,
@@ -74,6 +72,8 @@ const responses: Record<string, unknown> = {
 };
 
 let finishSearch: () => void;
+let progress: Record<string, unknown> = ready;
+let sendProgress: (next: object) => void;
 let requests: { url: string; body?: unknown }[] = [];
 let app: Record<string, unknown>;
 let svelte: typeof import('svelte');
@@ -111,7 +111,8 @@ beforeAll(async () => {
   globalThis.EventSource = class {
     onmessage?: (event: { data: string }) => void;
     constructor() {
-      setTimeout(() => this.onmessage?.({ data: JSON.stringify(ready) }));
+      sendProgress = (next) => this.onmessage?.({ data: JSON.stringify(next) });
+      setTimeout(() => sendProgress(progress));
     }
     close() {}
   } as unknown as typeof EventSource;
@@ -127,11 +128,16 @@ beforeAll(async () => {
   svelte = await import('svelte');
 });
 
-async function open() {
+async function mount(first: Record<string, unknown> = ready) {
   requests = [];
+  progress = first;
   localStorage.clear();
   const { default: App } = await import('../src/frontend/App.svelte');
   app = svelte.mount(App, { target: document.body });
+}
+
+async function open() {
+  await mount();
   for (let i = 0; i < 100 && !document.querySelector('.image-card'); i++) {
     await Bun.sleep(5);
     svelte.flushSync();
@@ -329,4 +335,48 @@ test('index cleanup counts shared data and forgets only chosen galleries', async
   free().click();
   await settle();
   expect(sent('/api/index/cleanup')).toEqual([{ galleryIds: ['x'] }]);
+});
+
+test('an outdated index is only rebuilt after the user agrees', async () => {
+  await mount({
+    ...ready,
+    stage: 'outdated',
+    unavailable: ['Drive (/mnt/drive)'],
+  });
+  await Bun.sleep(5);
+  await settle();
+  expect(find('.rebuild').textContent).toContain('Drive (/mnt/drive)');
+  expect((button('Clean up index') as HTMLButtonElement).disabled).toBe(true);
+  // Nothing is requested while the question is open.
+  expect(requests).toEqual([]);
+  button('OK, I understand').click();
+  await settle();
+  expect(requests.map((request) => request.url)).toEqual(['/api/reindex']);
+  sendProgress({ ...ready, busy: true, stage: 'starting' });
+  sendProgress(ready);
+  await settle();
+  expect(document.querySelectorAll('.image-card').length).toBe(2);
+});
+
+test('the large view shows the thumbnail until the original has loaded', async () => {
+  await open();
+  find('.image-open').click();
+  await settle();
+  const source = (selector: string) =>
+    find<HTMLImageElement>(selector).getAttribute('src');
+  expect(source('.photo img')).toBe('/api/images/a/thumbnail');
+  expect(source('.photo .original')).toBe('/api/images/a/view');
+  expect(find('.photo .original').className).not.toContain('loaded');
+  find('.photo .original').dispatchEvent(new Event('load'));
+  await settle();
+  expect(find('.photo .original').className).toContain('loaded');
+  // The next photo starts over, and one that cannot be read keeps its thumbnail.
+  find('[aria-label="Next item"]').click();
+  await settle();
+  expect(source('.photo .original')).toBe('/api/images/b/view');
+  find('.photo .original').dispatchEvent(new Event('error'));
+  await settle();
+  expect(document.querySelector('.photo .original')).toBeNull();
+  expect(source('.photo img')).toBe('/api/images/b/thumbnail');
+  expect(find('.photo').textContent).toContain('original cannot be shown');
 });

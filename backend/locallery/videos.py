@@ -1,9 +1,11 @@
-"""Bounded frame sampling with official Gemma selection and FFmpeg seeking."""
+"""Bounded frame sampling with official Gemma selection and FFmpeg."""
 
-import hashlib
 import json
 import math
+import re
 import shutil
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -12,7 +14,6 @@ import numpy as np
 from PIL import Image
 
 from .cancellation import run_command
-from .images import make_preview
 
 SUPPORTED_VIDEOS = {
     ".mp4",
@@ -27,7 +28,13 @@ SUPPORTED_VIDEOS = {
     ".m2ts",
     ".3gp",
 }
-VIDEO_PREPROCESS = "ffmpeg-seek-official-sampling-jpegli1280-v2"
+TOOLS = ("ffmpeg", "ffprobe", "cjpegli")
+# Reading a short video once is fastest. In a longer one, jumping to each frame
+# avoids decoding, and reading from a slow disk, everything in between.
+SINGLE_PASS_SECONDS = 120
+PARALLEL_FRAMES = 4
+SCALE = "scale=w='max(1,trunc(iw*sar))':h=ih,setsar=1,scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease"
+FRAME_TIME = re.compile(r"\bn: *\d+ +pts: *\S+ +pts_time:(\S+)")
 
 
 @dataclass(frozen=True)
@@ -39,15 +46,23 @@ class VideoSettings:
     enabled: bool = True
 
 
-def video_fingerprint(image_fingerprint, settings):
+@dataclass
+class SampledVideo:
+    """Frames on disk; width and height are those of the video as displayed."""
+
+    width: int
+    height: int
+    duration: float
+    manifest: str
+    poster: Path
+
+
+def sampling_key(settings):
+    """The settings that change which frames the model sees."""
     sampling = asdict(settings)
-    # Scanning policy does not change vectors or invalidate existing caches.
+    # Whether videos are scanned does not change those already indexed.
     sampling.pop("enabled")
-    return hashlib.sha256(
-        json.dumps(
-            [image_fingerprint, VIDEO_PREPROCESS, sampling], sort_keys=True
-        ).encode()
-    ).hexdigest()
+    return json.dumps(sampling, sort_keys=True)
 
 
 def tagged_duration(stream):
@@ -71,7 +86,7 @@ def probe_video(source, check_running=lambda: None):
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:stream_tags:format=duration",
+            "stream=width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,nb_frames,duration:stream_tags:format=duration",
             "-of",
             "json",
             str(source),
@@ -122,30 +137,105 @@ def probe_video(source, check_running=lambda: None):
     )
     if total <= 0:
         raise ValueError("Video contains no frames")
+    try:
+        ratio = float(Fraction(stream["sample_aspect_ratio"].replace(":", "/"))) or 1
+    except (KeyError, ValueError, ZeroDivisionError):
+        ratio = 1
     return dict(
         total_num_frames=total,
         fps=fps,
         duration=duration,
         height=stream["height"],
-        width=stream["width"],
+        width=max(1, int(stream["width"] * ratio)),
         video_backend="ffmpeg",
     )
 
 
+def run_ffmpeg(before, source, filters, output, count, timeout, check_running):
+    """Write up to `count` frames and return their times, relative to `before`."""
+    result = run_command(
+        [
+            *("ffmpeg", "-hide_banner", "-nostats", "-nostdin", "-v", "info"),
+            *before,
+            *("-i", str(source), "-map", "0:v:0"),
+            *("-vf", ",".join([*filters, "showinfo=checksum=0", SCALE])),
+            *("-fps_mode", "passthrough", "-frames:v", str(count)),
+            *("-c:v", "ppm", "-pix_fmt", "rgb24", "-f", "image2", str(output)),
+        ],
+        timeout=timeout,
+        check_running=check_running,
+    )
+    log = result.stderr.decode(errors="replace")
+    if result.returncode:
+        raise ValueError(f"FFmpeg failed: {' '.join(log.strip().splitlines()[-2:])}")
+    return [float(time) for time in FRAME_TIME.findall(log)]
+
+
+def read_once(source, targets, directory, pool, check_running):
+    """Pick every frame in one pass: the first at or after each target time."""
+    wanted = "+".join(
+        f"lt(prev_t,{target:.6f})*gte(t,{target:.6f})" for target in targets
+    )
+    times = run_ffmpeg(
+        (),
+        source,
+        [f"select='isnan(prev_t)+{wanted}'"],
+        directory / "%03d.ppm",
+        len(targets),
+        600,
+        check_running,
+    )
+    return [
+        (time, directory / f"{number:03}.ppm")
+        for number, time in enumerate(times, start=1)
+    ]
+
+
+def read_by_seeking(source, targets, directory, pool, check_running):
+    """Jump to each target separately; targets past the end give no frame."""
+
+    def read(numbered):
+        number, target = numbered
+        file = directory / f"{number:03}.ppm"
+        # Seeking decodes a few frames near each target instead of the whole video.
+        times = run_ffmpeg(
+            ("-ss", f"{target:.6f}"), source, [], file, 1, 120, check_running
+        )
+        return [(target + time, file) for time in times[:1]]
+
+    return [frame for frames in pool.map(read, enumerate(targets)) for frame in frames]
+
+
+def encode_frame(source, target, check_running):
+    result = run_command(
+        ["cjpegli", str(source), str(target), "--quality=90"],
+        timeout=120,
+        check_running=check_running,
+    )
+    if result.returncode:
+        raise ValueError(
+            f"cjpegli failed: {result.stderr.decode(errors='replace').strip()}"
+        )
+    source.unlink()
+
+
 def prepare_video(
     source: Path,
-    asset_id: str,
+    digest: str,
     storage: Path,
     settings: VideoSettings,
-    report=lambda message: None,
     check_running=lambda: None,
 ):
+    """Sample a video into JPEG frames that the model reads later."""
     from transformers.models.embedding_gemma2.video_processing_embedding_gemma2 import (
         EmbeddingGemma2VideoProcessor,
     )
     from transformers.video_utils import VideoMetadata
 
+    if missing := [tool for tool in TOOLS if not shutil.which(tool)]:
+        raise ValueError(f"Install {' and '.join(missing)} to index videos")
     metadata = probe_video(source, check_running)
+    fps = metadata["fps"]
     # Use the reference processor's index selection rather than reproducing its policy.
     indices = EmbeddingGemma2VideoProcessor().sample_frames(
         VideoMetadata(**metadata),
@@ -153,67 +243,56 @@ def prepare_video(
         max_frames=settings.max_frames,
         overflow_strategy=settings.overflow_strategy,
     )
-    directory = storage / "videos" / asset_id
-    directory.mkdir(parents=True, exist_ok=True)
-    frames = []
-    for number, index in enumerate(indices):
-        check_running()
-        report(f"Sampling video frame {number + 1}/{len(indices)} · {source.name}")
-        timestamp = float(index) / metadata["fps"]
-        # Input-side seek decodes a short GOP near each target instead of the whole clip.
-        result = run_command(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-nostdin",
-                "-ss",
-                str(timestamp),
-                "-i",
-                str(source),
-                "-map",
-                "0:v:0",
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=w='max(1,trunc(iw*sar))':h=ih,setsar=1,scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease",
-                "-f",
-                "image2pipe",
-                "-c:v",
-                "png",
-                "pipe:1",
-            ],
-            timeout=120,
-            check_running=check_running,
+    # Aim half a frame early, so rounding never skips the intended frame.
+    targets = sorted({max(0.0, (int(index) - 0.5) / fps) for index in indices})
+    single = metadata["duration"] <= SINGLE_PASS_SECONDS
+    videos = storage / "videos"
+    videos.mkdir(parents=True, exist_ok=True)
+    with (
+        tempfile.TemporaryDirectory(prefix="prepare-", dir=videos) as temporary,
+        ThreadPoolExecutor(PARALLEL_FRAMES) as pool,
+    ):
+        work, ready = Path(temporary), Path(temporary) / "ready"
+        ready.mkdir()
+        read = read_once if single else read_by_seeking
+        # Several targets can meet one frame, as in variable-rate videos.
+        frames = sorted(dict(read(source, targets, work, pool, check_running)).items())
+        if not frames:
+            raise ValueError("FFmpeg found no frame to sample")
+        names = [f"{number:03}.jpg" for number in range(len(frames))]
+        with Image.open(frames[0][1]) as frame:
+            size = frame.size
+        list(
+            pool.map(
+                lambda frame, name: encode_frame(frame[1], ready / name, check_running),
+                frames,
+                names,
+            )
         )
-        target = directory / f"{number:03}.jpg"
-        if frames and not (result.returncode or result.stdout or result.stderr):
-            # Seeking past the last frame decodes nothing. That frame is still on
-            # screen, as in variable-rate clips or durations covering longer audio.
-            shutil.copyfile(directory / frames[-1], target)
-            frames.append(target.name)
-            continue
-        if result.returncode or not result.stdout:
-            raise ValueError(
-                f"Could not extract video frame at {timestamp:.3f}s: {result.stderr.decode(errors='replace').strip()}"
-            )
-        temporary = directory / "frame.png"
-        try:
-            temporary.write_bytes(result.stdout)
-            cache, width, height = make_preview(
-                temporary, f"{asset_id}-{number:03}", storage, check_running
-            )
-            Path(cache).replace(target)
-            frames.append(target.name)
-        finally:
-            temporary.unlink(missing_ok=True)
-    metadata.update(
-        frames_indices=[int(index) for index in indices], width=width, height=height
+        width, height = metadata["width"], metadata["height"]
+        if (width > height) != (size[0] > size[1]) and size[0] != size[1]:
+            # FFmpeg applies the rotation that phones store beside the picture.
+            width, height = height, width
+        # The model is told when the frames it gets were really shown.
+        metadata.update(
+            frames_indices=[round(time * fps) for time, _ in frames],
+            width=size[0],
+            height=size[1],
+        )
+        (ready / "frames.json").write_text(
+            json.dumps(dict(metadata=metadata, frames=names))
+        )
+        directory = videos / digest
+        if directory.exists():
+            shutil.rmtree(directory)
+        ready.replace(directory)
+    return SampledVideo(
+        width,
+        height,
+        metadata["duration"],
+        str(directory / "frames.json"),
+        directory / names[len(names) // 2],
     )
-    manifest = directory / "frames.json"
-    manifest.write_text(json.dumps(dict(metadata=metadata, frames=frames)))
-    poster = directory / frames[len(frames) // 2]
-    return str(poster), width, height, metadata["duration"], str(manifest)
 
 
 def cache_exists(manifest):

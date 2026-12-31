@@ -19,6 +19,7 @@ def missing_config():
         FileNotFoundError("Missing model shard"),
         OSError("google/model does not appear to have a file named model.safetensors"),
         OSError("Can't load image processor for 'google/model'"),
+        OSError("Can't load feature extractor for 'google/model'"),
         OSError("Can't load video processor for 'google/model'"),
         OSError("Can't load tokenizer for 'google/model'"),
     ],

@@ -1,13 +1,12 @@
 """Find images that two folders share, or one folder repeats, and move chosen copies to the Trash.
 
-Embeddings propose candidates; they cannot tell a resized copy from the next shot
+Embeddings find similar images; they cannot tell a resized copy from the next shot
 of a burst. Only file hashes and full-resolution pixels establish a real copy.
 """
 
 import os
-import re
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -15,10 +14,11 @@ from send2trash import send2trash
 
 from .cancellation import ScanCancelled
 from .db import IMAGE_SELECT, folder_scope, scope_clause, to_image, vector_from
-from .images import _to_srgb
+from .images import is_exact, to_srgb
 
 MINIMUM_THRESHOLD = 0.9
-# Equal pixels give equal previews and embeddings, up to batch rounding.
+# Pictures that only look the same after colour conversion have equal embeddings, up
+# to rounding.
 PIXEL_CANDIDATE = 0.999
 KINDS = ("similar", "pixels", "file")
 BLOCK = 2048
@@ -35,44 +35,19 @@ def check_separate(left, right):
 def load_images(db, scope):
     clause, args = scope_clause(scope)
     return db.execute(
-        f"""SELECT i.key,i.id,i.path,i.size,i.hash,i.asset_id,a.cache,a.width,a.height,a.vector
-        FROM images i JOIN assets a ON a.id=i.asset_id
-        WHERE i.status='ready' AND a.media_type='image'{clause}
+        f"""SELECT i.key,i.id,i.path,i.size,i.hash,i.content_id,c.pixel_hash,c.profile_hash,c.width,c.height,c.vector
+        FROM images i JOIN contents c ON c.id=i.content_id
+        WHERE i.status='ready' AND c.media_type='image'{clause}
         ORDER BY i.path COLLATE NOCASE""",
         args,
     ).fetchall()
 
 
-# Pillow decodes these without dropping precision. Others, such as 32-bit integers
-# and floats, would be clipped to 8 bits and make different pictures look equal.
-EXACT_MODES = {"1", "L", "LA", "P", "PA", "RGB", "RGBA", "RGBX", "CMYK", "YCbCr"}
-
-
-def deep_avif(source):
-    """Read the bit depth from the AV1 configuration, as Pillow always gives 8 bits."""
-    data = Path(source).read_bytes()
-    # The third configuration byte holds the high-bit-depth flag (10 or 12 bits).
-    flags = re.findall(rb"av1C\x81.(.)", data, re.DOTALL)
-    return not flags or any(flag[0] & 0x40 for flag in flags)
-
-
 def drawn(source):
     """Open a still image and its colour profile, or None if 8-bit pixels lose data."""
     with Image.open(source) as image:
-        # Phones store extra pictures, such as gain maps, behind a normal JPEG.
-        if image.format != "MPO" and getattr(image, "n_frames", 1) > 1:
+        if not is_exact(image, source):
             return None
-        if not image.mode.startswith("I;16"):
-            modes = [
-                tile[3] if isinstance(tile[3], str) else (tile[3] or [""])[0]
-                for tile in image.tile
-            ]
-            if image.mode not in EXACT_MODES or any(
-                ";16" in str(mode) for mode in modes
-            ):
-                return None
-            if image.format == "AVIF" and deep_avif(source):
-                return None
         return ImageOps.exif_transpose(image), image.info.get("icc_profile")
 
 
@@ -98,7 +73,7 @@ def same_pixels(left, right, check_running=lambda: None):
         rgba = image.convert("RGBA")
         if first_profile != second_profile and profile:
             alpha = rgba.getchannel("A")
-            rgba = _to_srgb(image, profile).convert("RGBA")
+            rgba = to_srgb(image, profile).convert("RGBA")
             rgba.putalpha(alpha)
         return np.asarray(rgba)
 
@@ -107,16 +82,6 @@ def same_pixels(left, right, check_running=lambda: None):
     return np.array_equal(first[..., 3], second[..., 3]) and not np.any(
         (first[..., :3] != second[..., :3]).any(axis=-1) & (first[..., 3] > 0)
     )
-
-
-def original_size(source):
-    try:
-        with Image.open(source) as image:
-            width, height = image.size
-            rotated = image.getexif().get(274, 1) in (5, 6, 7, 8)
-            return (height, width) if rotated else (width, height)
-    except Exception:
-        return None, None
 
 
 class Links:
@@ -133,6 +98,27 @@ class Links:
 
     def join(self, first, second):
         self.parent[self.find(first)] = self.find(second)
+
+
+def may_look_identical(a, b):
+    """Whether only the colour profiles keep two pictures from being comparable."""
+    return (
+        a["pixel_hash"] is not None
+        and b["pixel_hash"] is not None
+        and a["profile_hash"] != b["profile_hash"]
+        and (a["width"], a["height"]) == (b["width"], b["height"])
+    )
+
+
+def equal_pixels(left, right):
+    """Pair up the positions of images with the same pixels and colour profile."""
+    found = defaultdict(lambda: ([], []))
+    for side, rows in enumerate((left, right)):
+        for position, row in enumerate(rows):
+            if row["pixel_hash"] is not None:
+                key = row["pixel_hash"], row["profile_hash"]
+                found[key][side].append(position)
+    return found.values()
 
 
 def compare(db, roots, left_folder, right_folder, threshold, workers, check_running):
@@ -168,7 +154,7 @@ def compare(db, roots, left_folder, right_folder, threshold, workers, check_runn
     kind = np.zeros(offset + len(right), dtype=np.int8)
     score = np.full(offset + len(right), -1, dtype=np.float32)
     copies = [[] for _ in kind]
-    # Pairs of distinct assets to compare pixel by pixel, with their image pairs.
+    # Pairs of distinct contents to compare pixel by pixel, with their image pairs.
     candidates = {}
     floor = min(threshold, PIXEL_CANDIDATE)
     left_vectors, right_vectors = (
@@ -206,29 +192,26 @@ def compare(db, roots, left_folder, right_folder, threshold, workers, check_runn
                     continue
                 if value >= threshold:
                     match(first, second, value)
-                if value >= PIXEL_CANDIDATE and (a["width"], a["height"]) == (
-                    b["width"],
-                    b["height"],
-                ):
-                    pair = a["asset_id"], b["asset_id"]
+                if value >= PIXEL_CANDIDATE and may_look_identical(a, b):
+                    pair = a["content_id"], b["content_id"]
                     candidates.setdefault(pair, []).append((first, second, value))
+
+    for positions, others in equal_pixels(left, right):
+        check_running()
+        for first in positions:
+            for second in others:
+                a, b = left[first], right[second]
+                if a["hash"] == b["hash"] or (within and first >= second):
+                    continue
+                value = min(1.0, float(left_vectors[first] @ right_vectors[second]))
+                match(first, second, value, KINDS.index("pixels"))
 
     def identical(pairs):
         first, second, _ = pairs[0]
-        a, b = left[first], right[second]
-        files = source(0, a), source(1, b)
         try:
-            with Image.open(files[0]) as one, Image.open(files[1]) as two:
-                same_profile = one.info.get("icc_profile") == two.info.get(
-                    "icc_profile"
-                )
-            # Previews are deterministic, so with equal profiles differing previews
-            # already prove differing pixels. Skip decoding the originals.
-            if same_profile and (
-                Path(a["cache"]).read_bytes() != Path(b["cache"]).read_bytes()
-            ):
-                return False
-            return same_pixels(*files, check_running)
+            return same_pixels(
+                source(0, left[first]), source(1, right[second]), check_running
+            )
         except ScanCancelled:
             raise
         except Exception:
@@ -248,12 +231,9 @@ def compare(db, roots, left_folder, right_folder, threshold, workers, check_runn
         side = int(position >= len(left))
         row = right[position - len(left)] if side else left[position]
         image = db.execute(IMAGE_SELECT + " AND i.key=?", (row["key"],)).fetchone()
-        width, height = original_size(source(side, row))
         return to_image(image) | dict(
             match=KINDS[kind[position]],
             score=float(score[position]),
-            originalWidth=width,
-            originalHeight=height,
             hash=row["hash"],
             size=row["size"],
             copies=copies[position],

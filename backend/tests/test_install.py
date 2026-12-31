@@ -19,7 +19,9 @@ def installation(tmp_path):
     project.mkdir()
     binaries.mkdir()
     album.mkdir()
-    for script in ("install.sh", "run.sh"):
+    for folder in ("scripts", "native"):
+        (project / folder).mkdir()
+    for script in ("install.sh", "run.sh", "scripts/build-encoder.sh"):
         shutil.copy2(ROOT / script, project / script)
     calls = tmp_path / "calls"
     env = os.environ | {"PATH": str(binaries), "INSTALL_CALLS": str(calls)}
@@ -126,20 +128,60 @@ def test_explicit_selection_skips_prompt_and_detection(installation, selection):
 
 def test_missing_dependency_stops_before_installation(installation):
     _, binaries, _, calls, _ = installation
-    (binaries / "cjpegli").unlink()
+    (binaries / "uv").unlink()
     result = invoke(installation, args=["--cpu"])
     assert result.returncode == 1
-    assert "Missing dependency: cjpegli" in result.stderr
+    assert "Missing dependency: uv" in result.stderr
     assert not calls.exists()
 
 
 def test_missing_video_tools_report_requirement(installation):
     _, binaries, _, _, _ = installation
     (binaries / "ffmpeg").unlink()
-    (binaries / "ffprobe").unlink()
+    (binaries / "cjpegli").unlink()
     result = invoke(installation, args=["--cpu"])
     assert result.returncode == 0, result.stderr
+    for tool in ("ffmpeg", "cjpegli"):
+        assert f"{tool} is missing" in result.stderr
     assert "video.enabled: false" in result.stderr
+
+
+def add_build_tools(installation, failing=None):
+    """Fake tools that record their calls; the C compiler creates its output."""
+    project, binaries, _, _, _ = installation
+    for tool in ("git", "cc", "cmake", "nasm"):
+        body = f'#!/bin/bash\nprintf "{tool}|%s\\n" "$*" >> "$INSTALL_CALLS"\n'
+        if tool == failing:
+            body += 'printf "broken %s\\n" "$0" >&2; exit 1\n'
+        if tool == "cc":
+            body += 'printf built > "${@: -1}"\n'
+        (binaries / tool).write_text(body)
+        (binaries / tool).chmod(0o755)
+    (binaries / "mv").symlink_to(shutil.which("mv"))
+    (project / "native/build").mkdir()
+    return project / "native/build/libsvt_avif.so"
+
+
+def test_encoder_is_built_from_the_recorded_submodule(installation):
+    library = add_build_tools(installation)
+    result = invoke(installation, args=["--cpu"])
+    assert result.returncode == 0, result.stderr
+    assert "SVT-AV1-HDR is ready" in result.stdout
+    assert library.read_text() == "built"
+    calls = installation[3].read_text()
+    assert "git|submodule update --init --depth 1 third_party/SVT-AV1-HDR" in calls
+
+
+@pytest.mark.parametrize("failing", [None, "cmake"])
+def test_installation_continues_without_the_encoder(installation, failing):
+    if failing:
+        add_build_tools(installation, failing)
+    result = invoke(installation, args=["--cpu"])
+    assert result.returncode == 0, result.stderr
+    reason = "broken" if failing else "Missing build tool: git"
+    assert "Pillow will create thumbnails" in result.stderr
+    assert reason in result.stderr
+    assert "Installation complete" in result.stdout
 
 
 def test_failed_sync_stops_before_build(installation):

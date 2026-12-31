@@ -57,8 +57,8 @@
 >
   <h2>Clean up index</h2>
   <p>
-    This removes only Locallery's own previews and search data. Your photos and
-    videos are never touched.
+    This removes only Locallery's own thumbnails and search data. Your photos
+    and videos are never touched.
   </p>
   {#if error}<p class="error-message" role="alert">{error}</p>{/if}
   {#if !summary}

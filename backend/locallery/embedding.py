@@ -1,13 +1,13 @@
 """Official Transformers preprocessing, projected pooling, and normalization."""
 
-import hashlib
-import json
-from importlib.metadata import version
 from pathlib import Path
 
 import numpy as np
 
-from .config import PREPROCESS, Config
+from .config import Config
+
+MODEL = "google/embeddinggemma-2"
+REVISION = "914f7f89142e33e77833254d9c9b90c3cef7303b"
 
 
 def cache_miss(error):
@@ -28,6 +28,7 @@ def cache_miss(error):
             (
                 "Can't load tokenizer for",
                 "Can't load image processor for",
+                "Can't load feature extractor for",
                 "Can't load video processor for",
             )
         )
@@ -76,11 +77,25 @@ def normalize(values, dimensions=768):
     return vector / norm
 
 
+def is_device_oom(error):
+    import torch
+
+    return isinstance(error, torch.OutOfMemoryError) or (
+        isinstance(error, RuntimeError)
+        and str(error).startswith(
+            ("CUDA out of memory", "MPS backend out of memory", "HIP out of memory")
+        )
+    )
+
+
 class Embedder:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, reference=False):
+        """`reference` gives the plain float32 model that others are compared with."""
         self.config = config
+        self.reference = reference
         self.model = None
-        self.fingerprint = ""
+        self.compiled = []
+        self.compilation_works = False
 
     def release_device_cache(self):
         import torch
@@ -90,32 +105,65 @@ class Embedder:
         elif self.device == "mps":
             torch.mps.empty_cache()
 
-    def embed_images(self, paths):
-        """Each conversation is one independent image, preserving input order."""
-        if not paths:
-            return np.empty((0, 768), dtype=np.float32)
-        self.load()
-        conversations = [
-            [{"role": "user", "content": [{"type": "image", "url": str(path)}]}]
-            for path in paths
-        ]
-        inputs = self.processor.apply_chat_template(
-            conversations,
+    def prepare_image(self, bitmap):
+        """Run the processor for one bitmap. Safe on several threads after load().
+
+        Never pass padding here: it would change the shared tokenizer's state.
+        """
+        return self.processor.apply_chat_template(
+            [{"role": "user", "content": [{"type": "image", "image": bitmap}]}],
             tokenize=True,
             return_dict=True,
             return_tensors="pt",
-            processor_kwargs={"padding": True},
-        ).to(self.device)
-        vectors = self._pool(inputs)
-        if vectors.shape != (len(paths), 768):
+        )
+
+    def embed_images(self, prepared):
+        """Embed independent prepare_image() results as one batch, in order."""
+        import torch
+
+        if not prepared:
+            return np.empty((0, 768), dtype=np.float32)
+        self.load()
+        text = ("input_ids", "attention_mask")
+        batch = dict(
+            self.processor.tokenizer.pad(
+                {key: [inputs[key][0] for inputs in prepared] for key in text},
+                return_tensors="pt",
+            )
+        )
+        for key in prepared[0]:
+            if key not in text:
+                batch[key] = torch.cat([inputs[key] for inputs in prepared])
+        vectors = self._pool(
+            {key: value.to(self.device) for key, value in batch.items()}
+        )
+        if vectors.shape != (len(prepared), 768):
             raise ValueError("Image batch returned an unexpected embedding shape")
         return vectors
 
     def _pool(self, inputs):
-        import torch
-
         if inputs["input_ids"].shape[-1] > 8192:
             raise ValueError("Query exceeds the model's 8,192-token context")
+        visual = any(key.startswith("pixel_values") for key in inputs)
+        if visual and self.compiled and not self.compilation_works:
+            # Layers compile on first use, which can fail on some systems.
+            try:
+                vectors = self._run(inputs)
+                self.compilation_works = True
+                return vectors
+            except Exception as error:
+                if is_device_oom(error):
+                    raise
+                reason = str(error).strip().partition("\n")[0]
+            print(f"Using the model without compilation: {reason}", flush=True)
+            for layer in self.compiled:
+                layer._compiled_call_impl = None
+            self.compiled = []
+        return self._run(inputs)
+
+    def _run(self, inputs):
+        import torch
+
         with torch.inference_mode():
             tokens = self.model(**inputs).last_hidden_state.float()
             mask = inputs["attention_mask"].unsqueeze(-1).float()
@@ -129,102 +177,65 @@ class Embedder:
             return
         import torch
         from transformers import AutoConfig, AutoModel
-        from transformers.utils.hub import cached_file, extract_commit_hash
 
-        config = self.config
-        device = config.device
+        device = self.config.device
         if device == "auto":
             device = "cuda" if torch.cuda.is_available() else "cpu"
-        dtype = config.dtype
-        if dtype == "auto":
-            dtype = (
-                "bfloat16"
-                if device.startswith("cuda") and torch.cuda.is_bf16_supported()
-                else "float32"
-            )
-        resolved_dtype = getattr(torch, dtype)
-        cache_dir = str(config.cache_dir) if config.cache_dir is not None else None
-        config_file = local_first(
-            cached_file,
-            config.model,
-            "config.json",
-            revision=config.revision,
-            cache_dir=cache_dir,
+        dtype = (
+            "bfloat16"
+            if not self.reference
+            and device.startswith("cuda")
+            and torch.cuda.is_bf16_supported()
+            else "float32"
         )
-        commit = extract_commit_hash(config_file, None)
-        revision = commit or config.revision
-        model_config = local_first(
-            AutoConfig.from_pretrained,
-            config.model,
-            revision=revision,
-            cache_dir=cache_dir,
+        cache_dir = self.config.cache_dir
+        options = dict(
+            revision=REVISION,
+            cache_dir=str(cache_dir) if cache_dir is not None else None,
         )
-        if getattr(model_config, "model_type", None) != "embedding_gemma2":
-            raise ValueError("embedding.model must be an EmbeddingGemma 2 checkpoint")
+        model_config = local_first(AutoConfig.from_pretrained, MODEL, **options)
         # Only vision and text are used; avoid loading the independent audio tower.
         model_config.audio_config = None
-        processor = local_first(
-            load_processor,
-            config.model,
-            revision=revision,
-            cache_dir=cache_dir,
-        )
+        processor = local_first(load_processor, MODEL, **options)
         model = (
             local_first(
                 AutoModel.from_pretrained,
-                config.model,
-                revision=revision,
-                cache_dir=cache_dir,
+                MODEL,
                 config=model_config,
-                dtype=resolved_dtype,
+                dtype=getattr(torch, dtype),
+                **options,
             )
             .to(device)
             .eval()
         )
-        local_identity = []
-        if Path(config.model).is_dir():
-            for file in sorted(Path(config.model).rglob("*")):
-                if file.is_file():
-                    stat = file.stat()
-                    local_identity.append(
-                        (
-                            str(file.relative_to(config.model)),
-                            stat.st_size,
-                            stat.st_mtime_ns,
-                        )
-                    )
-        identity = [
-            "transformers-pooling-v1",
-            config.model,
-            commit or config.revision,
-            local_identity,
-            device,
-            dtype,
-            version("transformers"),
-            PREPROCESS,
-            768,
-        ]
-        self.fingerprint = hashlib.sha256(
-            json.dumps(identity, sort_keys=True).encode()
-        ).hexdigest()
         self.processor, self.model, self.device = processor, model, device
-        print(
-            f"EmbeddingGemma 2 loaded on {device} ({dtype}) · revision {commit or config.revision or 'local'}",
-            flush=True,
-        )
+        if device.startswith("cuda") and not self.reference:
+            self.compile_vision()
+        print(f"EmbeddingGemma 2 loaded on {device} ({dtype})", flush=True)
+
+    def compile_vision(self):
+        """Speed up photos and video frames; results stay the same."""
+        self.compiled = [
+            module
+            for module in self.model.modules()
+            if type(module).__name__ == "Gemma4VisionEncoderLayer"
+        ]
+        for layer in self.compiled:
+            layer.compile()
 
     def embed(
         self,
         query: str | None = None,
-        image: str | None = None,
+        image=None,
         video: str | None = None,
     ):
+        """Embed text, a bitmap, or the frames in a video manifest, or combine them."""
         self.load()
         content = []
         if video:
             content.append({"type": "video"})
-        if image:
-            content.append({"type": "image", "url": str(image)})
+        if image is not None:
+            content.append({"type": "image", "image": image})
         if query:
             content.append(
                 {"type": "text", "text": f"task: search result | query: {query}"}

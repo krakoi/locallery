@@ -1,20 +1,25 @@
-"""All SQLite, ranking, and inference work belongs to one worker thread."""
+"""One thread owns SQLite, ranking and requests; a scan adds its own helper threads."""
 
+import json
+import os
 import traceback
 from threading import Event
 
-from . import duplicates, storage
+from . import avif, duplicates, storage
 from .cancellation import ScanCancelled
 from .db import (
     IMAGE_SELECT,
+    delete_index,
     folder_scope,
     folders,
     open_database,
+    outdated_galleries,
     to_image,
     vector_from,
 )
 from .embedding import Embedder
 from .groups import generate_groups
+from .images import read_picture
 from .indexer import initial_progress, scan
 from .vectors import Vectors
 
@@ -40,8 +45,58 @@ class Service:
         self.progress = self.progress | updates
         self.report(self.progress | {"errors": list(self.progress["errors"])})
 
-    def rescan(self, gallery_id=None, confirm_empty=False):
+    def unavailable_galleries(self, indexed):
+        """Name galleries whose records a rebuild loses until they are back.
+
+        `indexed` lists the (ID, path, name, has images) of the outdated index.
+        """
+        names = []
+        held = {row[0] for row in indexed if row[3]}
+        open_ids = self.open_ids()
+        for gallery in self.config.galleries:
+            try:
+                with os.scandir(gallery.path) as entries:
+                    # An unmounted drive can leave an empty folder behind.
+                    available = any(entries) or gallery.id not in held
+            except OSError:
+                available = False
+            if not available:
+                names.append(f"{gallery.name} ({gallery.path})")
+        return names + [
+            f"{name} ({path})"
+            for key, path, name, has_images in indexed
+            if key not in open_ids and has_images
+        ]
+
+    def open_index(self, reset):
+        """Open the database, or ask first if it has to be rebuilt."""
+        if self.db is None:
+            indexed = outdated_galleries(self.config)
+            if indexed is not None and not reset:
+                message = "This version of Locallery has to index everything again"
+                self.publish(
+                    busy=False,
+                    stage="outdated",
+                    message=message,
+                    unavailable=self.unavailable_galleries(indexed),
+                )
+                print(
+                    f"{message}. Open the app in your browser and confirm to start.",
+                    flush=True,
+                )
+                return False
+            if indexed is not None:
+                self.publish(message="Deleting the old index")
+                delete_index(self.config)
+            self.db = open_database(self.config)
+            self.vectors = Vectors(self.db)
+        return True
+
+    def rescan(self, gallery_id=None, confirm_empty=False, reset=False):
         """Scan one gallery, or all of them when none is given.
+
+        An index of another version is only deleted with `reset`, which the user
+        confirms; without it, the scan stops and waits for that.
 
         Until a full scan has succeeded, other galleries may lack a vector index or
         hold half-updated records, so one gallery alone cannot make the library ready.
@@ -54,11 +109,12 @@ class Service:
                 for gallery in self.config.galleries
                 if scan_all or gallery.id == gallery_id
             ]
+            self.publish(message="Opening library")
+            if not self.open_index(reset):
+                return
             self.publish(message="Loading EmbeddingGemma 2")
-            if self.db is None:
-                self.db = open_database(self.config)
-                self.vectors = Vectors(self.db)
             self.embedder.load()
+            avif.choose_encoder()
             self.check_running()
 
             failed, errors = 0, []
@@ -67,6 +123,7 @@ class Service:
                 confirmed = confirm_empty and gallery.id == gallery_id
                 self.scan_gallery(gallery, confirmed, failed, errors)
                 failed, errors = self.progress["failed"], self.progress["errors"]
+            storage.compact(self.db, self.config.storage)
             self.publish(
                 busy=False,
                 stage="ready",
@@ -217,8 +274,6 @@ class Service:
         )
 
     def get_groups(self, gallery_id):
-        import json
-
         self.require_gallery(gallery_id)
         groups = []
         for row in self.db.execute(
@@ -237,27 +292,33 @@ class Service:
             )
         return groups
 
-    def image_file(self, image_id, kind):
-        self.require_ready()
-        image = self.get_image(image_id)
-        if kind == "preview":
-            from pathlib import Path
+    def thumbnail(self, image_id):
+        self.get_image(image_id)
+        return self.db.execute(
+            "SELECT t.data FROM images i JOIN thumbnails t ON t.content_id=i.content_id WHERE i.id=?",
+            (image_id,),
+        ).fetchone()["data"]
 
-            row = self.db.execute(
-                "SELECT a.cache FROM images i JOIN assets a ON a.id=i.asset_id WHERE i.id=?",
-                (image_id,),
-            ).fetchone()
-            file = Path(row["cache"]).resolve()
-            if not file.is_relative_to(self.config.storage):
-                raise ValueError("Preview is outside application storage")
-        else:
-            root = self.roots()[image["galleryId"]]
-            file = (root / image["path"]).resolve()
-            if not file.is_relative_to(root):
-                raise ValueError("File is outside the image library")
+    def original_file(self, image_id):
+        image = self.get_image(image_id)
+        root = self.roots()[image["galleryId"]]
+        file = (root / image["path"]).resolve()
+        if not file.is_relative_to(root):
+            raise ValueError("File is outside the image library")
         if not file.is_file():
             raise ValueError("File not found; rescan the library")
         return file
+
+    def reference_bitmap(self, image_id):
+        """Decode the original again: the model never sees compressed thumbnails."""
+        try:
+            return read_picture(self.original_file(image_id), self.check_running).bitmap
+        except ScanCancelled:
+            raise
+        except Exception as error:
+            raise ValueError(
+                f"The original photo is needed to refine this search, but it cannot be read: {error}"
+            ) from error
 
     def search(self, request):
         self.require_ready()
@@ -270,20 +331,19 @@ class Service:
         reference = None
         if image_id := request.get("referenceImageId"):
             reference = self.db.execute(
-                "SELECT i.key,a.vector,a.cache,a.media_type,a.video_manifest FROM images i JOIN assets a ON a.id=i.asset_id WHERE i.status='ready' AND i.id=?",
+                "SELECT i.key,c.vector,c.media_type,c.manifest FROM images i JOIN contents c ON c.id=i.content_id WHERE i.status='ready' AND i.id=?",
                 (image_id,),
             ).fetchone()
             if not reference:
                 raise ValueError("Reference image not found")
         if query:
             if reference and reference["media_type"] == "video":
-                vector = self.embedder.embed(
-                    query=query, video=reference["video_manifest"]
-                )
+                vector = self.embedder.embed(query=query, video=reference["manifest"])
+            elif reference:
+                bitmap = self.reference_bitmap(image_id)
+                vector = self.embedder.embed(query=query, image=bitmap)
             else:
-                vector = self.embedder.embed(
-                    query=query, image=reference["cache"] if reference else None
-                )
+                vector = self.embedder.embed(query=query)
         elif reference:
             vector = vector_from(reference["vector"])
         else:

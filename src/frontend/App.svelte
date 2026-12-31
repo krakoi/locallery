@@ -15,7 +15,7 @@
     SearchResult,
   } from '../shared/types';
   import { api } from './api';
-  import { durationLabel, preview } from './format';
+  import { durationLabel, thumbnail } from './format';
   import { readHistory, remember, clearHistory } from './history';
 
   let mode = $state<'all' | 'folders' | 'discover' | 'duplicates' | 'history'>(
@@ -63,6 +63,10 @@
   let similarityLevel = $state(2);
   let selectedSimilarity = $derived(similarityLevels[similarityLevel]);
 
+  // Nothing can be browsed or scanned while a scan runs or a question is open.
+  let blocked = $derived(
+    !progress || progress.busy || progress.stage === 'outdated',
+  );
   let gallery = $derived(galleries.find((g) => g.id === galleryId));
   let unavailable = $derived(galleries.filter((g) => g.status !== 'ready'));
   let searches = $derived(history.filter((h) => h.galleryId === galleryId));
@@ -249,7 +253,7 @@
     id = galleryId,
     group: number | null = null,
   ) {
-    if (progress?.busy) {
+    if (blocked) {
       return;
     }
 
@@ -357,6 +361,15 @@
     }
   }
 
+  async function rebuild() {
+    error = '';
+    try {
+      await api('/reindex', {});
+    } catch (e) {
+      error = (e as Error).message;
+    }
+  }
+
   onMount(() => {
     history = readHistory();
     try {
@@ -395,7 +408,7 @@
         searching = false;
         viewer = null;
       }
-      if (!next.busy && (!loaded || wasBusy)) {
+      if (!blocked && (!loaded || wasBusy)) {
         void reload();
       }
     };
@@ -431,7 +444,7 @@
         <span class="nav-label">GALLERY</span><select
           value={galleryId}
           title={gallery?.path}
-          disabled={!progress || progress.busy}
+          disabled={blocked}
           onchange={(event) => switchGallery(event.currentTarget.value)}
         >
           {#each galleries as entry (entry.id)}<option
@@ -503,12 +516,12 @@
     <div class="sidebar-bottom">
       <div class="local-indicator"><span></span> Local &amp; private</div>
       <p>Your media stay on your machine.<br />Powered by EmbeddingGemma 2.</p>
-      <button class="rescan" disabled={progress?.busy} onclick={() => rescan()}>
+      <button class="rescan" disabled={blocked} onclick={() => rescan()}>
         ↻ Rescan {galleries.length > 1 && gallery ? gallery.name : 'library'}
       </button>
       <button
         class="rescan"
-        disabled={!progress || progress.busy}
+        disabled={blocked}
         onclick={() => (cleaning = true)}
       >
         ⌫ Clean up index
@@ -582,6 +595,28 @@
                 <b>{failure.path}</b><br />{failure.message}
               </p>{/each}
           </details>{/if}
+      </section>
+    {:else if progress.stage === 'outdated'}
+      <section class="index-screen rebuild">
+        <div class="eyebrow">A NEW INDEX IS NEEDED</div>
+        <h1>Your library has to be indexed again.</h1>
+        <p>
+          This version of Locallery stores its index differently. The old index
+          will be deleted and everything indexed from the start, which can take
+          a while. Your photos and videos are not touched.
+        </p>
+        {#if progress.unavailable.length}<div class="index-panel">
+            <strong>These galleries cannot be reached or are not open:</strong>
+            <ul>
+              {#each progress.unavailable as name (name)}<li>{name}</li>{/each}
+            </ul>
+            <p>
+              Their old records are deleted too. They are indexed again when a
+              later scan finds them.
+            </p>
+          </div>{/if}
+        {#if error}<p class="error-message" role="alert">{error}</p>{/if}
+        <button class="primary" onclick={rebuild}>OK, I understand</button>
       </section>
     {:else}
       <section class="content">
@@ -716,7 +751,7 @@
               </span>
             </div>
             {#if reference}<div class="reference-chip">
-                <img src={preview(reference)} alt={reference.name} /><span>
+                <img src={thumbnail(reference)} alt={reference.name} /><span>
                   Finding media like <strong>{reference.name}</strong>
                 </span><button
                   aria-label="Clear reference media"
@@ -792,7 +827,7 @@
                   <div class="group-mosaic">
                     {#each group.representatives as image (image.id)}<img
                         loading="lazy"
-                        src={preview(image)}
+                        src={thumbnail(image)}
                         alt={image.name}
                       />{/each}
                   </div>
@@ -877,7 +912,7 @@
                 {#each visible as image (image.id)}<article class="image-card">
                     <button class="image-open" onclick={() => (viewer = image)}>
                       <img
-                        src={preview(image)}
+                        src={thumbnail(image)}
                         alt={image.name}
                         loading="lazy"
                         width={image.width}

@@ -1,5 +1,6 @@
 """Regressions found by reviewing real-world files, clients, and signals."""
 
+import io
 import os
 import shutil
 import signal
@@ -15,7 +16,7 @@ from fastapi.testclient import TestClient
 from locallery.config import Config, Gallery, choose_library, read_config
 from locallery.db import open_database
 from locallery.embedding import normalize
-from locallery.images import make_preview
+from locallery.images import read_picture
 from locallery.indexer import scan
 from locallery.server import create_app, host_allowed, origin_allowed
 from locallery.service import Service
@@ -26,16 +27,17 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 class FakeEmbedder:
-    fingerprint = "regression-fixture"
-
     def __init__(self, config=None):
         pass
 
     def load(self):
         pass
 
-    def embed_images(self, paths):
-        return np.stack([normalize(np.ones(768)) for _ in paths])
+    def prepare_image(self, bitmap):
+        return bitmap
+
+    def embed_images(self, bitmaps):
+        return np.stack([normalize(np.ones(768)) for _ in bitmaps])
 
 
 def ffmpeg(*args):
@@ -79,10 +81,8 @@ def gradient():
     return Image.fromarray(np.tile(np.arange(256, dtype=np.uint8), (32, 1)))
 
 
-def preview_row(source, tmp_path):
-    cache, _, _ = make_preview(source, source.stem, tmp_path / "data")
-    with Image.open(cache) as preview:
-        return np.asarray(preview.convert("L"))[16].astype(int)
+def bitmap_row(source):
+    return np.asarray(read_picture(source).bitmap.convert("L"))[16].astype(int)
 
 
 @pytest.mark.parametrize("mode", ["L", "LA", "P", "RGB", "RGBA"])
@@ -97,7 +97,7 @@ def test_unusual_color_profiles_keep_the_image(tmp_path, mode, corrupt):
     image = image.convert("RGB").quantize(256) if mode == "P" else image.convert(mode)
     source = tmp_path / "source.png"
     image.save(source, icc_profile=profile)
-    assert np.abs(preview_row(source, tmp_path) - np.arange(256)).max() <= 8
+    assert np.abs(bitmap_row(source) - np.arange(256)).max() <= 2
 
 
 @pytest.mark.parametrize("extension", ["png", "tif"])
@@ -105,7 +105,7 @@ def test_sixteen_bit_grayscale_is_scaled_not_clipped(tmp_path, extension):
     source = tmp_path / f"source.{extension}"
     values = np.tile(np.arange(256, dtype=np.uint16) * 257, (32, 1))
     Image.fromarray(values).save(source)
-    assert np.abs(preview_row(source, tmp_path) - np.arange(256)).max() <= 4
+    assert np.abs(bitmap_row(source) - np.arange(256)).max() <= 2
 
 
 @pytest.mark.parametrize("extension", ["mkv", "webm"])
@@ -119,16 +119,15 @@ def test_video_shorter_than_its_audio_uses_the_video_duration(tmp_path, extensio
     prepare_video(source, "clip", tmp_path / "data", VideoSettings())
 
 
-def test_sampling_past_the_last_frame_repeats_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("limit", [0, 120])
+def test_no_frame_is_sampled_past_the_end(tmp_path, monkeypatch, limit):
     source = tmp_path / "source.mp4"
     ffmpeg("-f", "lavfi", "-i", "testsrc=d=2:s=64x48:r=10", source)
     metadata = probe_video(source) | {"duration": 5.0, "total_num_frames": 50}
     monkeypatch.setattr("locallery.videos.probe_video", lambda *args: metadata)
+    monkeypatch.setattr("locallery.videos.SINGLE_PASS_SECONDS", limit)
     prepare_video(source, "clip", tmp_path / "data", VideoSettings())
-    frames = sorted((tmp_path / "data/videos/clip").glob("*.jpg"))
-    assert len(frames) >= 4
-    assert frames[-1].read_bytes() == frames[-2].read_bytes()
-    assert frames[0].read_bytes() != frames[-1].read_bytes()
+    assert len(list((tmp_path / "data/videos/clip").glob("*.jpg"))) == 2
 
 
 @pytest.mark.parametrize(
@@ -136,7 +135,7 @@ def test_sampling_past_the_last_frame_repeats_it(tmp_path, monkeypatch):
     [
         ("64x48", "2", (128, 48)),
         ("64x48", "1", (64, 48)),
-        ("1000x480", "2", (1280, 307)),
+        ("1000x480", "2", (2000, 480)),
     ],
 )
 def test_anamorphic_video_keeps_its_display_shape(tmp_path, size, ratio, expected):
@@ -150,10 +149,13 @@ def test_anamorphic_video_keeps_its_display_shape(tmp_path, size, ratio, expecte
         f"setsar={ratio}",
         source,
     )
-    _, width, height, _, _ = prepare_video(
-        source, "clip", tmp_path / "data", VideoSettings()
-    )
-    assert (width, height) == pytest.approx(expected, abs=1)
+    video = prepare_video(source, "clip", tmp_path / "data", VideoSettings())
+    assert (video.width, video.height) == expected
+    with Image.open(video.poster) as poster:
+        assert max(poster.size) <= 1280
+        assert poster.width / poster.height == pytest.approx(
+            expected[0] / expected[1], rel=0.01
+        )
 
 
 def test_failed_scan_logs_a_traceback(tmp_path, capsys):
@@ -236,17 +238,33 @@ def test_origin_policy():
     assert not origin_allowed("http://localhost.evil.example", "localhost:3000")
 
 
-def test_unchanged_previews_are_not_sent_again(client):
+def test_photos_are_not_stored_by_the_browser(client):
     item = client.get(images_url(client)).json()["items"][0]
-    url = f"/api/images/{item['id']}/preview"
-    first = client.get(url)
-    etag = first.headers["etag"]
-    for value in (etag, f'W/{etag}, "other"', "*"):
-        cached = client.get(url, headers={"if-none-match": value})
-        assert cached.status_code == 304 and not cached.content
-        assert cached.headers["etag"] == etag
-    changed = client.get(url, headers={"if-none-match": '"other"'})
-    assert changed.status_code == 200 and changed.content == first.content
+    for kind, media_type in (
+        ("thumbnail", "image/avif"),
+        ("view", "image/png"),
+        ("original", "image/png"),
+    ):
+        response = client.get(f"/api/images/{item['id']}/{kind}")
+        assert response.status_code == 200
+        assert response.headers["content-type"] == media_type
+        assert response.headers["cache-control"] == "no-store"
+    assert client.get(f"/api/images/{item['id']}/preview").status_code == 404
+
+
+def test_tiff_is_converted_only_for_viewing(tmp_path, client):
+    Image.new("RGB", (3000, 40), "blue").save(tmp_path / "library/scan.tif")
+    client.post("/api/rescan")
+    while client.get("/api/status").json()["busy"]:
+        time.sleep(0.02)
+    items = client.get(images_url(client)).json()["items"]
+    url = f"/api/images/{items[-1]['id']}"
+    shown = client.get(f"{url}/view")
+    assert shown.headers["content-type"] == "image/jpeg"
+    with Image.open(io.BytesIO(shown.content)) as image:
+        assert image.size == (3000, 40)
+    data = client.get(f"{url}/original").content
+    assert data == (tmp_path / "library/scan.tif").read_bytes()
 
 
 # Configuration and launch
@@ -273,9 +291,9 @@ def test_ctrl_c_through_the_bun_launcher_shuts_down_cleanly(tmp_path):
         port = listener.getsockname()[1]
     (tmp_path / "bogus").mkdir()
     (tmp_path / ".locallery").mkdir()
-    # An unusable local checkpoint keeps the server up without loading a model.
+    # An empty model cache keeps the server up without loading a model.
     (tmp_path / ".locallery/config.yaml").write_text(
-        f"server:\n  port: {port}\nembedding:\n  model: ./bogus\n  device: cpu\n"
+        f"server:\n  port: {port}\nembedding:\n  cache_dir: {tmp_path / 'bogus'}\n  device: cpu\n"
     )
     process = subprocess.Popen(
         ["bun", str(REPO / "scripts/start.ts")],

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { ImageItem } from '../shared/types';
+  import { original, thumbnail } from './format';
 
   let { item }: { item: ImageItem } = $props();
   let failed = $state(false);
@@ -11,8 +12,8 @@
     controls
     playsinline
     preload="metadata"
-    poster={`/api/images/${item.id}/preview`}
-    src={`/api/images/${item.id}/original`}
+    poster={thumbnail(item)}
+    src={original(item)}
     onerror={() => (failed = true)}
   >
     Your browser cannot play this video.

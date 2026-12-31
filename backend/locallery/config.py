@@ -11,7 +11,6 @@ import yaml
 
 from .videos import VideoSettings
 
-PREPROCESS = "pillow-jpegli-q90-srgb-white-oriented-fit1280-v2"
 # JSON lists of folders chosen at launch, inherited by reload workers.
 LIBRARY_VARIABLE = "LOCALLERY_LIBRARIES"
 ADDED_LIBRARY_VARIABLE = "LOCALLERY_ADDED_LIBRARIES"
@@ -19,9 +18,7 @@ SOURCE_ROOT = Path(__file__).resolve().parents[2]
 DEFAULTS = {
     "server": {"host": "127.0.0.1", "port": 3000},
     "embedding": {
-        "model": "google/embeddinggemma-2",
         "device": "auto",
-        "dtype": "auto",
         "cache_dir": None,
         "batch_size": "auto",
     },
@@ -53,10 +50,7 @@ class Config:
     storage: Path
     host: str = "127.0.0.1"
     port: int = 3000
-    model: str = "google/embeddinggemma-2"
-    revision: str | None = None
     device: str = "auto"
-    dtype: str = "auto"
     video: VideoSettings = field(default_factory=VideoSettings)
     cache_dir: Path | None = None
     batch_size: int | str = "auto"
@@ -219,25 +213,19 @@ def read_config(cwd: Path | None = None, global_directory: Path | None = None):
         | mapping(global_raw.get("embedding"), "embedding")
         | mapping(local_raw.get("embedding"), "embedding")
     )
-    # Old llama-server connection settings are harmless during migration.
-    for name in ("base_url", "timeout_seconds", "concurrency"):
-        if name in embedding:
-            print(
-                f"Ignoring legacy embedding.{name}; inference now runs in Python",
-                flush=True,
-            )
-    allowed = {
-        "model",
-        "revision",
-        "device",
-        "dtype",
-        "cache_dir",
-        "batch_size",
-        "base_url",
-        "timeout_seconds",
-        "concurrency",
-    }
-    if unknown := set(embedding) - allowed:
+    # Settings of earlier versions, which wrote some of them into the global file.
+    for names, reason in (
+        (("model", "revision", "dtype"), "the model and its precision are fixed"),
+        (
+            ("base_url", "timeout_seconds", "concurrency"),
+            "inference now runs in Python",
+        ),
+    ):
+        for name in names:
+            if name in embedding:
+                del embedding[name]
+                print(f"Ignoring embedding.{name}: {reason}", flush=True)
+    if unknown := set(embedding) - set(DEFAULTS["embedding"]):
         raise ValueError(f"Unknown embedding settings: {', '.join(sorted(unknown))}")
     batch_size = embedding["batch_size"]
     if batch_size != "auto" and (
@@ -278,13 +266,6 @@ def read_config(cwd: Path | None = None, global_directory: Path | None = None):
     entries = selected or configured[0] or configured[1] or [(".", None)]
     storage = (local_dir / "data").resolve()
     galleries = resolve_galleries(entries + added, cwd, storage)
-    model = text(embedding["model"], "embedding.model")
-    # Explicit filesystem model paths are relative to the working directory.
-    if model.startswith((".", "/", "~")):
-        model = str((cwd / Path(model).expanduser()).resolve())
-    revision = embedding.get("revision")
-    if revision is not None:
-        revision = text(revision, "embedding.revision")
     cache_dir = embedding.get("cache_dir")
     if cache_dir is not None:
         cache_dir = (
@@ -295,11 +276,6 @@ def read_config(cwd: Path | None = None, global_directory: Path | None = None):
         device.startswith("cuda:") and device[5:].isdigit()
     ):
         raise ValueError("embedding.device must be auto, cpu, cuda, cuda:N, or mps")
-    dtype = embedding["dtype"]
-    if dtype not in ("auto", "float32", "bfloat16"):
-        raise ValueError(
-            "embedding.dtype must be auto, float32, or bfloat16; float16 is unsafe for this model"
-        )
     video = (
         DEFAULTS["video"]
         | mapping(global_raw.get("video"), "video")
@@ -324,10 +300,7 @@ def read_config(cwd: Path | None = None, global_directory: Path | None = None):
         storage,
         host,
         port,
-        model,
-        revision,
         device,
-        dtype,
         VideoSettings(**video),
         cache_dir,
         batch_size,

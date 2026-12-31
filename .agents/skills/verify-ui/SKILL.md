@@ -26,6 +26,7 @@ for i in $(seq 90); do curl -s 127.0.0.1:3100/api/status | grep '"busy":false' &
 
 - Expect `"stage":"ready"` and `"failed":0`; otherwise read `$S/log`. The index is reused on later starts.
 - `test/media` holds ten CC0 photos (two cats, two soups, two beaches, a city at night, a train, a bicycle, a sunflower) in three subfolders, plus a cat video. Screenshots of it are safe to share.
+- `"stage":"outdated"` means that the index is from another version: confirm the notice in the browser.
 - After frontend edits: `bun run build`, then `page.reload()`. After backend edits: restart.
 
 ## 2. Drive

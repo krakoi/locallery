@@ -1,0 +1,4 @@
+[submodule "third_party/SVT-AV1-HDR"]
+	path = third_party/SVT-AV1-HDR
+	url = https://github.com/juliobbv-p/SVT-AV1-HDR
+	branch = main

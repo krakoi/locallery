@@ -23,12 +23,12 @@ mode = sys.argv[4].removeprefix("double-")
 server.SHUTDOWN_TIMEOUT = 1.5
 
 class Embedder:
-    fingerprint = 'shutdown-test'
     def __init__(self, config): pass
     def load(self):
         if mode == 'load': time.sleep(60)
-    def embed_images(self, paths):
-        return np.stack([self.embed(image=path) for path in paths])
+    def prepare_image(self, bitmap): return bitmap
+    def embed_images(self, bitmaps):
+        return np.stack([self.embed(image=bitmap) for bitmap in bitmaps])
     def embed(self, **kwargs):
         print('EMBED', flush=True)
         time.sleep(60 if mode in ('inference', 'batch-inference') else 0.15)
@@ -37,12 +37,13 @@ class Embedder:
         return vector
 
 if mode == 'prepare':
-    import locallery.images as images
-    original_run = images.run_command
+    import locallery.videos as videos
+    original_run = videos.run_command
     def slow_encoder(args, timeout, check_running):
         child = "import os,sys,time; from pathlib import Path; Path(sys.argv[1], 'encoder-' + str(os.getpid()) + '.pid').write_text(str(os.getpid())); time.sleep(60)"
         return original_run([sys.executable, '-c', child, sys.argv[2]], timeout, check_running)
-    images.run_command = slow_encoder
+    videos.run_command = lambda args, *rest, **options: (
+        slow_encoder if args[0] == 'cjpegli' else original_run)(args, *rest, **options)
 
 app = server.create_app(Config((Gallery(Path(sys.argv[1]), "Library"),), Path(sys.argv[2]), batch_size=3 if mode in ('batch-inference', 'prepare') else 'auto'), Embedder)
 runner = getattr(server, 'GalleryServer', uvicorn.Server)
@@ -74,7 +75,10 @@ def test_ctrl_c_closes_sse_and_stops_scan(tmp_path, mode):
 
     source = tmp_path / "source"
     source.mkdir()
-    if scenario in ("scan", "inference", "batch-inference", "prepare"):
+    if scenario == "prepare":
+        command = "ffmpeg -v error -f lavfi -i testsrc=d=3:s=64x48:r=10"
+        subprocess.run([*command.split(), str(source / "clip.mp4")], check=True)
+    elif scenario in ("scan", "inference", "batch-inference"):
         for number in range(60):
             Image.new("RGB", (8, 8), (number, 0, 0)).save(source / f"{number}.png")
     with socket.socket() as listener:
@@ -125,6 +129,11 @@ if __name__ == '__main__':
                 time.sleep(0.05)
         if scenario in ("scan", "inference", "batch-inference", "prepare"):
             time.sleep(0.4)
+        if scenario == "prepare":
+            deadline = time.monotonic() + 20
+            while not list((tmp_path / "data").glob("encoder-*.pid")):
+                assert time.monotonic() < deadline, "Video encoding did not start"
+                time.sleep(0.05)
         started = time.monotonic()
         process.send_signal(signal.SIGINT)
         if mode.startswith("double-"):

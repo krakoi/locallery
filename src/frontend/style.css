@@ -683,6 +683,20 @@ h2 {
   color: var(--muted);
   margin: 15px 0 36px;
 }
+.rebuild > p {
+  max-width: 560px;
+  line-height: 1.7;
+}
+.rebuild .index-panel {
+  max-width: 560px;
+  font-size: 12px;
+  line-height: 1.7;
+}
+.rebuild ul {
+  margin: 10px 0;
+  padding-left: 20px;
+  overflow-wrap: anywhere;
+}
 .index-panel {
   width: 100%;
   max-width: 680px;
@@ -801,11 +815,44 @@ h2 {
   background: #0b100a;
   padding: 12px;
 }
-.viewer-image img,
 .viewer-image video {
   max-width: calc(100% - 100px);
   max-height: 100%;
   object-fit: contain;
+}
+.photo {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  container-type: size;
+  display: grid;
+  place-items: center;
+}
+/* The thumbnail and the original fill the same box, so nothing jumps. */
+.photo img {
+  grid-area: 1 / 1;
+  width: min(
+    var(--photo-width) * 1px,
+    100cqw,
+    100cqh * var(--photo-width) / var(--photo-height)
+  );
+  aspect-ratio: var(--photo-width) / var(--photo-height);
+}
+.photo .original {
+  /* As in thumbnails, transparent pictures are shown on white. */
+  background: white;
+  visibility: hidden;
+}
+.photo .loaded {
+  visibility: visible;
+}
+.photo p {
+  grid-area: 1 / 1;
+  align-self: end;
+  padding: 6px 10px;
+  border-radius: 5px;
+  background: #0b100ae0;
+  font-size: 12px;
 }
 .viewer-image button {
   font-size: 23px;
@@ -1018,7 +1065,6 @@ h2 {
   .viewer-image {
     gap: 4px;
   }
-  .viewer-image img,
   .viewer-image video {
     max-width: calc(100% - 60px);
   }

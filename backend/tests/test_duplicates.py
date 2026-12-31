@@ -12,8 +12,8 @@ from fastapi.testclient import TestClient
 from locallery import duplicates, server
 from locallery.config import Config, Gallery, read_config
 from locallery.db import folder_id, open_database
-from locallery.duplicates import same_pixels
 from locallery.embedding import normalize
+from locallery.images import read_picture
 from locallery.server import create_app
 from locallery.service import Service
 from PIL import Image, ImageCms, PngImagePlugin
@@ -23,21 +23,22 @@ class FakeEmbedder:
     """Place images by average colour, so close shades are close embeddings."""
 
     def __init__(self, config=None):
-        self.fingerprint = "duplicates-fixture-v1"
         self.count = 0
 
     def load(self):
         pass
 
-    def embed_images(self, paths):
-        self.count += len(paths)
-        return np.stack([self.embed(image=path) for path in paths])
+    def prepare_image(self, bitmap):
+        return bitmap
+
+    def embed_images(self, bitmaps):
+        self.count += len(bitmaps)
+        return np.stack([self.embed(image=bitmap) for bitmap in bitmaps])
 
     def embed(self, query=None, image=None):
         vector = np.zeros(768, dtype=np.float32)
         if image:
-            with Image.open(image) as source:
-                vector[:3] = np.asarray(source.convert("RGB")).mean(axis=(0, 1)) / 255
+            vector[:3] = np.asarray(image).mean(axis=(0, 1)) / 255
         else:
             vector[{"red": 0, "green": 1, "blue": 2}[query]] = 1
         return normalize(vector)
@@ -234,18 +235,6 @@ def test_trash_folders_are_not_indexed(world):
     assert paths(start(), config.galleries[0]) == ["Trash/b.png"]
 
 
-def test_old_index_format_is_rebuilt_reusing_embeddings(world):
-    left, _, config, start = world
-    save(picture(1), left / "a.png")
-    service = start()
-    service.db.execute("PRAGMA user_version=0")
-    service.db.executescript("DROP TABLE folders; CREATE TABLE folders (id TEXT);")
-    service.close()
-    again = start()
-    assert again.embedder.count == 0
-    assert paths(again, config.galleries[0]) == ["a.png"]
-
-
 # Configuration
 
 
@@ -253,6 +242,16 @@ def configure(tmp_path, text):
     (tmp_path / ".locallery").mkdir(exist_ok=True)
     (tmp_path / ".locallery/config.yaml").write_text(text)
     return read_config(tmp_path, tmp_path / "global").galleries
+
+
+def test_commits_do_not_wait_for_the_disk(tmp_path):
+    db = open_database(Config((Gallery(tmp_path, "Photos"),), tmp_path / "data"))
+    try:
+        # Losing the last commits in a power cut is only safe in WAL mode.
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 1
+    finally:
+        db.close()
 
 
 def test_gallery_configuration(tmp_path, monkeypatch):
@@ -356,7 +355,7 @@ def test_kinds_grouping_and_order(world):
     first = result["groups"][0]
     assert first["left"][0]["copies"] == [first["right"][0]["id"]]
     assert first["left"][0]["size"] == file.stat().st_size
-    assert first["left"][0]["originalWidth"] == 40
+    assert first["left"][0]["width"] == 40
     assert result["groups"][2]["left"][0]["copies"] == []
 
 
@@ -414,10 +413,44 @@ def test_repeats_across_blocks(world, monkeypatch):
     assert [len(item["copies"]) for item in group["left"]] == [4] * 5
 
 
+def srgb_profile():
+    return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+
+def test_only_different_profiles_need_the_originals(world, monkeypatch):
+    left, right, _, start = world
+    save(picture(1), left / "a.png")
+    save(picture(1), right / "same.png", compress_level=1)
+    save(picture(1), right / "tagged.png", icc_profile=srgb_profile())
+    service = start()
+    compared, original = [], duplicates.same_pixels
+
+    def record(first, second, check):
+        compared.append(second.name)
+        return original(first, second, check)
+
+    monkeypatch.setattr(duplicates, "same_pixels", record)
+    (group,) = compare(service)["groups"]
+    assert [i["match"] for i in group["right"]] == ["pixels", "pixels"]
+    assert compared == ["tagged.png"]
+
+
+def test_equal_pixels_match_whatever_their_embeddings(world):
+    left, right, _, start = world
+    save(picture(1), left / "a.png")
+    save(picture(1), right / "a.tif")
+    service = start()
+    vector = normalize(np.eye(768)[5]).astype("<f4").tobytes()
+    key = "(SELECT content_id FROM images WHERE path='a.tif')"
+    service.db.execute(f"UPDATE contents SET vector=? WHERE id={key}", (vector,))
+    (group,) = compare(service)["groups"]
+    assert group["left"][0]["match"] == "pixels" and group["left"][0]["score"] == 0
+
+
 def test_undecodable_candidate_does_not_end_the_comparison(world, monkeypatch):
     left, right, _, start = world
     save(picture(1), left / "a.png")
-    save(picture(1), right / "a.png", compress_level=1)
+    save(picture(1), right / "a.png", icc_profile=srgb_profile())
     service = start()
 
     def broken(*args):
@@ -448,6 +481,17 @@ def test_threshold_and_folder_choice(world):
         compare(service, 0.98, "missing", one.id)
 
 
+def same_pixels(first, second):
+    """Compare two files both ways: by stored hashes, and by their originals."""
+    one, two = read_picture(first), read_picture(second)
+    result = duplicates.same_pixels(first, second)
+    if one.profile_hash == two.profile_hash:
+        assert result == (
+            one.pixel_hash is not None and one.pixel_hash == two.pixel_hash
+        )
+    return result
+
+
 def test_pixel_equality_means_equal_drawings(tmp_path):
     base = picture(1)
     png = save(base, tmp_path / "a.png")
@@ -469,8 +513,7 @@ def test_pixel_equality_means_equal_drawings(tmp_path):
     assert not same(base, "lossy.jpg", quality=95)
     assert not same(base.resize((80, 60)), "large.png")
     assert not same(base, "frames.gif", save_all=True, append_images=[picture(2)])
-    srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-    assert same(base, "srgb.png", icc_profile=srgb)
+    assert same(base, "srgb.png", icc_profile=srgb_profile())
 
 
 @pytest.mark.parametrize("dtype", ["float32", "int32"])
@@ -642,8 +685,13 @@ def test_cleanup_forgets_closed_galleries_and_unused_data(world, tmp_path):
     # Opening fewer galleries hides the others without losing their records.
     with pytest.raises(ValueError, match="not found"):
         service.get_folders(config.galleries[1].id)
-    previews = config.storage / "previews"
-    (previews / "leftover.jpg").write_bytes(b"x" * 1000)
+    leftover = config.storage / "videos/prepare-interrupted"
+    leftover.mkdir(parents=True)
+    (leftover / "000.jpg").write_bytes(b"x" * 1000)
+
+    def thumbnails():
+        return service.db.execute("SELECT count(*) FROM thumbnails").fetchone()[0]
+
     summary = service.index_summary()
     assert [(g["name"], g["count"]) for g in summary["galleries"]] == [("Right", 2)]
     assert 0 < summary["galleries"][0]["bytes"] < summary["unusedBytes"] + 10000
@@ -651,13 +699,13 @@ def test_cleanup_forgets_closed_galleries_and_unused_data(world, tmp_path):
     with pytest.raises(ValueError, match="open gallery"):
         service.clean_up([config.galleries[0].id])
     assert service.clean_up([])["galleries"] == summary["galleries"]
-    assert len(list(previews.iterdir())) == 2
+    assert thumbnails() == 2 and not leftover.exists()
     after = service.clean_up([config.galleries[1].id])
     assert after == {"galleries": [], "shared": [], "unusedBytes": 0}
-    assert len(list(previews.iterdir())) == 1
+    assert thumbnails() == 1
     assert (right / "own.png").exists() and (right / "shared.png").exists()
     item = service.get_images(config.galleries[0].id, 1, 1)["items"][0]
-    assert service.image_file(item["id"], "preview").is_file()
+    assert service.thumbnail(item["id"])
 
 
 def test_cleanup_reports_data_shared_by_closed_galleries(world, tmp_path):
