@@ -29,10 +29,10 @@ SUPPORTED_VIDEOS = {
     ".3gp",
 }
 TOOLS = ("ffmpeg", "ffprobe", "cjpegli")
-# Reading a short video once is fastest. In a longer one, jumping to each frame
-# avoids decoding, and reading from a slow disk, everything in between.
+# Without keyframes near the wanted times, reading a short video once is fastest.
+# In a longer one, jumping to each frame avoids decoding everything in between.
 SINGLE_PASS_SECONDS = 120
-PARALLEL_FRAMES = 4
+PARALLEL_FRAMES = 8
 SCALE = "scale=w='max(1,trunc(iw*sar))':h=ih,setsar=1,scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease"
 FRAME_TIME = re.compile(r"\bn: *\d+ +pts: *\S+ +pts_time:(\S+)")
 
@@ -206,6 +206,56 @@ def read_by_seeking(source, targets, directory, pool, check_running):
     return [frame for frames in pool.map(read, enumerate(targets)) for frame in frames]
 
 
+def read_keyframes(source, targets, directory, pool, check_running):
+    """Take a keyframe for each target that has one nearby; also return the rest.
+
+    A keyframe is decoded alone. Any other frame needs all frames since the last
+    keyframe, which takes minutes of processor time for a short 4K video.
+    """
+    gaps = [after - before for before, after in zip(targets, targets[1:])]
+    # Half the smallest gap, so that two targets never share a keyframe.
+    nearby = min(gaps, default=1.0) / 2
+
+    def read(numbered):
+        number, target = numbered
+        file = directory / f"key-{number:03}.ppm"
+        latest = target + nearby
+        options = ("-threads", "1", "-skip_frame", "nokey", "-noaccurate_seek")
+        try:
+            times = run_ffmpeg(
+                (*options, "-ss", f"{latest:.6f}"),
+                source,
+                [],
+                file,
+                1,
+                120,
+                check_running,
+            )
+        except ValueError:
+            return None
+        # FFmpeg goes to the last keyframe before `latest`, however old it is.
+        if times and file.exists() and abs(latest + times[0] - target) <= nearby:
+            return max(0.0, latest + times[0]), file
+        return None
+
+    found = list(pool.map(read, enumerate(targets)))
+    return (
+        [frame for frame in found if frame],
+        [target for target, frame in zip(targets, found) if not frame],
+    )
+
+
+def read_frames(source, targets, duration, directory, pool, check_running):
+    frames, missing = read_keyframes(source, targets, directory, pool, check_running)
+    if missing:
+        # One pass decodes everything, so it only pays off for most of the frames.
+        single = duration <= SINGLE_PASS_SECONDS and len(missing) * 2 > len(targets)
+        read = read_once if single else read_by_seeking
+        frames += read(source, missing, directory, pool, check_running)
+    # Several targets can meet one frame, as in variable-rate videos.
+    return sorted(dict(frames).items())
+
+
 def encode_frame(source, target, check_running):
     result = run_command(
         ["cjpegli", str(source), str(target), "--quality=90"],
@@ -245,7 +295,6 @@ def prepare_video(
     )
     # Aim half a frame early, so rounding never skips the intended frame.
     targets = sorted({max(0.0, (int(index) - 0.5) / fps) for index in indices})
-    single = metadata["duration"] <= SINGLE_PASS_SECONDS
     videos = storage / "videos"
     videos.mkdir(parents=True, exist_ok=True)
     with (
@@ -254,9 +303,9 @@ def prepare_video(
     ):
         work, ready = Path(temporary), Path(temporary) / "ready"
         ready.mkdir()
-        read = read_once if single else read_by_seeking
-        # Several targets can meet one frame, as in variable-rate videos.
-        frames = sorted(dict(read(source, targets, work, pool, check_running)).items())
+        frames = read_frames(
+            source, targets, metadata["duration"], work, pool, check_running
+        )
         if not frames:
             raise ValueError("FFmpeg found no frame to sample")
         names = [f"{number:03}.jpg" for number in range(len(frames))]
