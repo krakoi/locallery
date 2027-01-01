@@ -229,7 +229,7 @@ When a new version of Locallery needs a different index, it tells you so and wai
 
 Each video gets one embedding from sampled visual frames; audio is not indexed. The default samples at 1 FPS, keeping at most 32 frames spread across the clip. `overflow_strategy: truncate` keeps the opening frames instead. Timestamps are passed to the official processor.
 
-`video.fps` accepts values greater than 0 and up to 60; `max_frames` accepts 1–48. A short event may fall between samples, and search returns whole videos, not matching timestamps. The model is told when each frame was really shown, to within half a frame. Variable-frame-rate files and samples past the end can give fewer frames. Videos of up to two minutes are read once; in longer ones, FFmpeg jumps to each frame.
+`video.fps` accepts values greater than 0 and up to 60; `max_frames` accepts 1–48. A short event may fall between samples, and search returns whole videos, not matching timestamps. The model is told when each frame was really shown, to within half a frame. Variable-frame-rate files and samples past the end can give fewer frames. Where a keyframe lies close to a wanted time, that keyframe is used, because it can be decoded alone. Other frames are decoded exactly.
 
 Video indexing can be slow. With `video.enabled: false`, existing indexed videos remain available, but new or changed videos wait until scanning is enabled again.
 
@@ -294,7 +294,7 @@ Backend tests use fake embedders. They cover copies and their failures, errors a
 
 With the actual model, embeddings from the compiled bfloat16 model on an RTX 5060 Ti matched float32 at 0.9998 or better for the sample images, and float32 on the CPU matched float32 on the GPU at 1.000000. The re-index notice, large view (TIFF, transparent and missing originals), video seeking, refining a search by photo, and the Duplicates page were checked in Chromium. Firefox and Safari, MPS inference and other operating systems have not been checked. Installer checks use fake dependency commands; the encoder build itself was run on Linux with GCC.
 
-With an RTX 5060 Ti, a Ryzen 9 5950X and 8 workers, 140 real photos (mostly 13 MP) indexed at 15.9 images/s from a cold 5,400 rpm hard drive that also held the index. The previous version reached 10.5–10.8. Reading from the drive is now the limit. In ten real 1080p videos on that drive, reading once was fastest up to about 95 seconds, and jumping to each frame beyond about 130 seconds. Search uses approximate ranking above 10,000 eligible files; retrieval quality on very large real libraries remains unverified.
+With an RTX 5060 Ti, a Ryzen 9 5950X and 8 workers, 140 real photos (mostly 13 MP) indexed at 15.9 images/s from a cold 5,400 rpm hard drive that also held the index. The previous version reached 10.5–10.8. Reading from the drive is now the limit. Using keyframes cut the time to sample a 40-second 4K, 60 fps HEVC clip from 59 to 4 seconds, measured while another scan was running. For 11 real 1080p videos, embeddings from keyframes matched those from exact frames at 0.976 or better. Search uses approximate ranking above 10,000 eligible files; retrieval quality on very large real libraries remains unverified.
 
 </details>
 

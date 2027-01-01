@@ -258,6 +258,44 @@ def test_both_ways_of_sampling_give_the_frames_and_their_real_times(
     assert results[0] == results[1] and len(set(results[0])) == 6
 
 
+@pytest.mark.parametrize("name", ["clip.mp4", "clip.mts"])
+def test_keyframes_replace_decoding_and_have_their_real_times(
+    tmp_path, monkeypatch, name
+):
+    source = tmp_path / name
+    # A keyframe every 0.8 seconds. The .mts file does not start at time zero and has
+    # no seek index, so some of its keyframes are missed.
+    command = "ffmpeg -v error -f lavfi -i testsrc=d=9:s=64x48:r=10 -g 8"
+    subprocess.run([*command.split(), str(source)], check=True)
+    exact, decoded = videos.read_by_seeking, []
+
+    def record(source, targets, *args):
+        decoded.extend(targets)
+        return exact(source, targets, *args)
+
+    monkeypatch.setattr(videos, "read_by_seeking", record)
+    monkeypatch.setattr(videos, "read_once", record)
+    settings = VideoSettings(max_frames=5)
+    video = prepare_video(source, "keys", tmp_path, settings)
+    _, metadata = load_video_cache(video.manifest)
+    indices = list(metadata.frames_indices)
+    assert len(indices) == 5 and len(decoded) < 5
+    if name == "clip.mp4":
+        assert decoded == [] and all(index % 8 == 0 for index in indices)
+    # Decoding exactly those frames gives the same pictures.
+    monkeypatch.setattr(
+        videos, "read_keyframes", lambda _, targets, *rest: ([], targets)
+    )
+    monkeypatch.setattr(
+        "transformers.models.embedding_gemma2.video_processing_embedding_gemma2."
+        "EmbeddingGemma2VideoProcessor.sample_frames",
+        lambda *args, **options: np.array(indices),
+    )
+    again = prepare_video(source, "exact", tmp_path, settings)
+    assert decoded
+    assert frames_of(video) == frames_of(again)
+
+
 def test_rotated_video_reports_its_displayed_shape(video_library, tmp_path):
     _, _, source = video_library
     rotated = tmp_path / "rotated.mp4"

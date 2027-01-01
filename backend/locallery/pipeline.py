@@ -426,13 +426,14 @@ class ImagePipeline:
 
 
 class VideoPipeline(ImagePipeline):
-    """Index videos one at a time, sampling the next while the model is busy."""
+    """Embed videos one at a time, sampling the next ones while the model is busy."""
 
     waiting_limit = VIDEOS
 
     def __init__(self, *args, **options):
         super().__init__(*args, **options)
-        self.workers = self.batch_size = 1
+        # Sampling one video already runs several processes.
+        self.workers, self.batch_size = 2, 1
 
     def prepare_file(self, file, source):
         self.message = f"Sampling and embedding videos · {source.name}"

@@ -28,9 +28,9 @@ Queue limits: 64 files before preparation, 32 photos before embedding (about 250
 
 **After the scan:** the vector index and discovery groups are rebuilt as today, then the database is compacted if needed.
 
-**Videos** are a separate phase after all photos, using the same reader, embedding and saver threads. Each video is embedded on its own, but the steps overlap: while the GPU works on one video, one thread already extracts the frames of the next. Up to 4 prepared videos wait; their frames are on disk, about 4 MB per video. Sampled frames remain JPEG files made by cjpegli; only the poster becomes a thumbnail in SQLite. cjpegli becomes optional, needed only for videos, like FFmpeg.
+**Videos** are a separate phase after all photos, using the same reader, embedding and saver threads. Each video is embedded on its own, but the steps overlap: while the GPU works on one video, two threads already extract the frames of the next ones. Up to 4 prepared videos wait; their frames are on disk, about 4 MB per video. Sampled frames remain JPEG files made by cjpegli; only the poster becomes a thumbnail in SQLite. cjpegli becomes optional, needed only for videos, like FFmpeg.
 
-**Extracting frames:** today FFmpeg starts once per frame, which takes about ten times longer than embedding the video. For videos up to 2 minutes, one FFmpeg pass extracts all frames instead. Longer videos keep the jumps to each frame, because a full pass would decode and read the whole file, but with 4 frames at once. Check the 2-minute limit on real videos from the hard disk. The frames need not be the same ones as today, but the times given to the model must be those of the frames actually extracted.
+**Extracting frames:** decoding is the slowest part of high-resolution videos, so FFmpeg jumps to the keyframe nearest to each wanted time and decodes only that, eight at a time. A keyframe counts if it is within half the distance between two wanted times. The other frames are decoded exactly: in one pass when a video of up to 2 minutes lacks most of them, otherwise with a jump to each. The model is told the real time of every frame. Two videos are prepared at once.
 
 ## Model
 

@@ -98,7 +98,7 @@
   <text text-anchor="middle" x="125" y="620">finds new videos</text>
   <rect class="box step" x="290" y="552" width="170" height="86" rx="8" />
   <text class="title" text-anchor="middle" x="375" y="591.5">Extract frames</text>
-  <text text-anchor="middle" x="375" y="611.5">1 thread, FFmpeg</text>
+  <text text-anchor="middle" x="375" y="611.5">2 threads, FFmpeg</text>
   <rect class="box step" x="540" y="552" width="170" height="86" rx="8" />
   <text class="title" text-anchor="middle" x="625" y="583">Embedding</text>
   <text text-anchor="middle" x="625" y="603">same thread,</text>
